@@ -91,6 +91,9 @@ class Library {
 
   final AppDatabase db;
 
+  /// Reads a file's fingerprint; replaced in tests.
+  Future<String?> Function(String uri) fingerprinter = Files.fingerprint;
+
   /// Folder id to an in-flight scan.
   final ValueNotifier<Map<int, ScanState>> scans = ValueNotifier<Map<int, ScanState>>(const <int, ScanState>{});
   final Map<int, StreamSubscription<List<ScannedEntry>>> _running = <int, StreamSubscription<List<ScannedEntry>>>{};
@@ -333,6 +336,9 @@ class Library {
     // Batches are written in arrival order; the end of the walk waits for
     // the last write before pruning what wasn't seen.
     Future<void> writes = Future<void>.value();
+    bool writeFailed = false;
+    // removeFolder drops the entry from _running: later writes are skipped.
+    bool removed() => !_running.containsKey(folderId);
     _running[folderId] = Platform.scan(f.uri, exts: deviceExts).listen(
       (List<ScannedEntry> batch) {
         found += batch.length;
@@ -340,73 +346,97 @@ class Library {
         for (final ScannedEntry s in batch) {
           seen.add(s.docId);
         }
-        writes = writes.then(
-          (_) => db.batch((Batch b) {
-            for (final ScannedEntry s in batch) {
-              final Entry? old = known[s.docId];
-              final int dot = s.name.lastIndexOf('.');
-              final String ext = s.isDir || dot < 0
-                  ? ''
-                  : (s.name.toLowerCase().endsWith('.fb2.zip') ? 'fbz' : s.name.substring(dot + 1).toLowerCase());
-              if (old == null) {
-                b.insert(
-                  db.entries,
-                  EntriesCompanion.insert(
-                    folderId: folderId,
-                    docId: s.docId,
-                    uri: s.uri,
-                    parent: s.parent,
-                    name: s.name,
-                    ext: ext,
-                    mime: Value<String?>(s.mime),
-                    isDir: s.isDir,
-                    size: Value<int>(s.size),
-                    modified: Value<int>(s.modified),
-                    source: Value<String>(f.source),
-                  ),
-                  mode: InsertMode.insertOrIgnore,
-                );
-              } else if (old.size != s.size ||
-                  old.modified != s.modified ||
-                  old.name != s.name ||
-                  old.parent != s.parent) {
-                final bool contentChanged = old.size != s.size || old.modified != s.modified;
-                b.update(
-                  db.entries,
-                  EntriesCompanion(
-                    uri: Value<String>(s.uri),
-                    parent: Value<String>(s.parent),
-                    name: Value<String>(s.name),
-                    ext: Value<String>(ext),
-                    size: Value<int>(s.size),
-                    modified: Value<int>(s.modified),
-                    fingerprint: contentChanged ? const Value<String?>(null) : Value<String?>(old.fingerprint),
-                    enriched: contentChanged ? const Value<int>(0) : Value<int>(old.enriched),
-                  ),
-                  where: ($EntriesTable x) => x.id.equals(old.id),
-                );
-              }
-            }
-          }),
-        );
+        writes = writes
+            .then(
+              (_) => removed()
+                  ? null
+                  : db.batch((Batch b) {
+                      for (final ScannedEntry s in batch) {
+                        final Entry? old = known[s.docId];
+                        final int dot = s.name.lastIndexOf('.');
+                        final String ext = s.isDir || dot < 0
+                            ? ''
+                            : (s.name.toLowerCase().endsWith('.fb2.zip')
+                                  ? 'fbz'
+                                  : s.name.substring(dot + 1).toLowerCase());
+                        if (old == null) {
+                          b.insert(
+                            db.entries,
+                            EntriesCompanion.insert(
+                              folderId: folderId,
+                              docId: s.docId,
+                              uri: s.uri,
+                              parent: s.parent,
+                              name: s.name,
+                              ext: ext,
+                              mime: Value<String?>(s.mime),
+                              isDir: s.isDir,
+                              size: Value<int>(s.size),
+                              modified: Value<int>(s.modified),
+                              source: Value<String>(f.source),
+                            ),
+                            mode: InsertMode.insertOrIgnore,
+                          );
+                        } else if (old.size != s.size ||
+                            old.modified != s.modified ||
+                            old.name != s.name ||
+                            old.parent != s.parent) {
+                          final bool contentChanged = old.size != s.size || old.modified != s.modified;
+                          b.update(
+                            db.entries,
+                            EntriesCompanion(
+                              uri: Value<String>(s.uri),
+                              parent: Value<String>(s.parent),
+                              name: Value<String>(s.name),
+                              ext: Value<String>(ext),
+                              size: Value<int>(s.size),
+                              modified: Value<int>(s.modified),
+                              fingerprint: contentChanged
+                                  ? const Value<String?>(null)
+                                  : Value<String?>(old.fingerprint),
+                              enriched: contentChanged ? const Value<int>(0) : Value<int>(old.enriched),
+                            ),
+                            where: ($EntriesTable x) => x.id.equals(old.id),
+                          );
+                        }
+                      }
+                    }),
+            )
+            .catchError((Object _) {
+              writeFailed = true;
+            });
       },
       onError: (Object e) async {
-        await writes;
-        await (db.update(
-          db.folders,
-        )..where((x) => x.id.equals(folderId))).write(const FoldersCompanion(accessLost: Value<bool>(true)));
-        if (!done.isCompleted) done.complete();
+        try {
+          await writes;
+          if (!removed()) {
+            await (db.update(
+              db.folders,
+            )..where((x) => x.id.equals(folderId))).write(const FoldersCompanion(accessLost: Value<bool>(true)));
+          }
+        } catch (_) {
+          // The scan is over either way; `done` below always completes.
+        } finally {
+          if (!done.isCompleted) done.complete();
+        }
       },
       onDone: () async {
-        await writes;
-        final List<int> gone = <int>[
-          for (final Entry e in known.values)
-            if (!seen.contains(e.docId)) e.id,
-        ];
-        // Nothing else is written: a rescan that finds nothing new must not
-        // re-run the library's queries.
-        if (gone.isNotEmpty) await (db.delete(db.entries)..where((x) => x.id.isIn(gone))).go();
-        if (!done.isCompleted) done.complete();
+        try {
+          await writes;
+          final List<int> gone = <int>[
+            for (final Entry e in known.values)
+              if (!seen.contains(e.docId)) e.id,
+          ];
+          // Nothing else is written: a rescan that finds nothing new must not
+          // re-run the library's queries. A walk whose writes failed prunes nothing.
+          if (gone.isNotEmpty && !writeFailed && !removed()) {
+            await (db.delete(db.entries)..where((x) => x.id.isIn(gone))).go();
+          }
+        } catch (_) {
+          // A failed prune leaves stale rows until the next walk.
+        } finally {
+          if (!done.isCompleted) done.complete();
+        }
       },
       cancelOnError: true,
     );
@@ -627,11 +657,15 @@ class Library {
             ),
           );
     } else {
+      final bool stale = d.finished && d.progress < 0.95;
+      if (stale) await StatsStore(db).setFinished(fingerprint, finished: false);
       await (db.update(db.documents)..where((x) => x.fingerprint.equals(fingerprint))).write(
         DocumentsCompanion(
           uri: Value<String>(ref.uri),
           name: Value<String>(ref.name),
           openedAt: Value<DateTime?>(now),
+          // A "finished" flag left behind by a jump to the end, with the place now far short of it.
+          finished: stale ? const Value<bool>(false) : const Value<bool>.absent(),
           title: title == null ? const Value<String?>.absent() : Value<String?>(title),
           author: author == null ? const Value<String?>.absent() : Value<String?>(author),
           units: units == null ? const Value<int?>.absent() : Value<int?>(units),
@@ -659,13 +693,16 @@ class Library {
     int? readMs,
     int? readWords,
   }) async {
+    final bool wasFinished = (await document(fingerprint))?.finished ?? false;
+    // Finished at the end; a later place below 95% (read back, re-reading) clears it.
     await db.customStatement(
       'UPDATE documents SET position = ?, progress = ?, "where" = ?, mode = ?, read_ms = read_ms + ?, read_words = read_words + ?, '
-      'finished = CASE WHEN ? >= 0.999 THEN 1 ELSE finished END WHERE fingerprint = ?',
-      <Object?>[locator, progress, where, mode, readMs ?? 0, readWords ?? 0, progress, fingerprint],
+      'finished = CASE WHEN ? >= 0.999 THEN 1 WHEN ? < 0.95 THEN 0 ELSE finished END WHERE fingerprint = ?',
+      <Object?>[locator, progress, where, mode, readMs ?? 0, readWords ?? 0, progress, progress, fingerprint],
     );
     // Insights' "finished" date, once (V3-INSIGHTS).
     if (progress >= 0.999) await StatsStore(db).setFinished(fingerprint, finished: true);
+    if (progress < 0.95 && wasFinished) await StatsStore(db).setFinished(fingerprint, finished: false);
   }
 
   Future<void> setFinished(String fingerprint, {required bool finished}) async {
@@ -790,15 +827,37 @@ class Library {
 
   /// "Remove from Recents": gone from Home and Recents; its place, highlights
   /// and notes stay (opening the file again brings it back).
-  Future<void> forgetRecent(String uri) => db.transaction(() async {
-    final String? fp = await fingerprintAt(uri);
-    await removeRecent(uri);
-    if (fp == null) return;
-    await (db.delete(db.recents)..where((r) => r.fingerprint.equals(fp))).go();
-    await (db.update(
-      db.documents,
-    )..where((d) => d.fingerprint.equals(fp))).write(const DocumentsCompanion(openedAt: Value<DateTime?>(null)));
-  });
+  Future<void> forgetRecent(String uri) async {
+    final Set<String> uris = <String>{uri};
+    await db.transaction(() async {
+      final String? fp = await fingerprintAt(uri);
+      await removeRecent(uri);
+      if (fp == null) return;
+      for (final Recent r in await (db.select(db.recents)..where((r) => r.fingerprint.equals(fp))).get()) {
+        uris.add(r.uri);
+      }
+      await (db.delete(db.recents)..where((r) => r.fingerprint.equals(fp))).go();
+      await (db.update(
+        db.documents,
+      )..where((d) => d.fingerprint.equals(fp))).write(const DocumentsCompanion(openedAt: Value<DateTime?>(null)));
+    });
+    await _releaseUnused(uris);
+  }
+
+  /// Gives back the persisted read grant of each file no Recents row or library entry uses
+  /// any more (Android keeps a limited number; Kotlin never releases a folder's).
+  Future<void> _releaseUnused(Iterable<String> uris) async {
+    for (final String u in uris) {
+      final bool inRecents = await (db.select(db.recents)..where((r) => r.uri.equals(u))).getSingleOrNull() != null;
+      final bool inEntries =
+          await (db.select(db.entries)
+                ..where((e) => e.uri.equals(u))
+                ..limit(1))
+              .get()
+              .then((l) => l.isNotEmpty);
+      if (!inRecents && !inEntries) await Platform.releaseFile(u);
+    }
+  }
 
   /// What Unfurl can do about a file it couldn't read at [asked]: the same
   /// content somewhere it may read (returned as the first value), or the
@@ -815,7 +874,26 @@ class Library {
       for (final DocRef copy in await copiesOf(fp, except: asked.uri)) {
         final DocRef? r = await Platform.stat(copy.uri);
         // The file there may have changed since it was indexed.
-        if (r != null && await Files.fingerprint(r.uri) == fp) return (r, null);
+        if (r != null && await fingerprinter(r.uri) == fp) return (r, null);
+      }
+      // A folder scanned but not yet enriched has no fingerprints: the same
+      // name and size in an allowed folder is a candidate, kept only if the
+      // content matches.
+      final Set<String> tried = <String>{asked.uri};
+      final List<Entry> maybe =
+          await (db.select(db.entries)..where(
+                (e) =>
+                    e.ext.equals(asked.extension) &
+                    e.name.equals(asked.name) &
+                    e.hidden.equals(false) &
+                    e.fingerprint.isNull() &
+                    (asked.size > 0 ? e.size.equals(asked.size) : const Constant<bool>(true)),
+              ))
+              .get();
+      for (final Entry e in maybe) {
+        if (!tried.add(e.uri)) continue;
+        final DocRef? r = await Platform.stat(e.uri);
+        if (r != null && await fingerprinter(r.uri) == fp) return (r, null);
       }
     }
     return (
@@ -850,8 +928,10 @@ class Library {
   Future<void> removeRecent(String uri) => (db.delete(db.recents)..where((r) => r.uri.equals(uri))).go();
 
   Future<void> clearRecents() async {
+    final List<String> uris = <String>[for (final Recent r in await db.select(db.recents).get()) r.uri];
     await db.delete(db.recents).go();
     await db.update(db.documents).write(const DocumentsCompanion(openedAt: Value<DateTime?>(null)));
+    await _releaseUnused(uris);
   }
 
   // ---------------------------------------------------------------- annotations

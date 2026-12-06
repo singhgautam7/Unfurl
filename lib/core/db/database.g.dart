@@ -5885,6 +5885,7 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   );
   late final Index entriesExt = Index('entries_ext', 'CREATE INDEX entries_ext ON entries (ext)');
   late final Index entriesFp = Index('entries_fp', 'CREATE INDEX entries_fp ON entries (fingerprint)');
+  late final Index entriesUri = Index('entries_uri', 'CREATE INDEX entries_uri ON entries (uri)');
   late final Index annotationsDoc = Index(
     'annotations_doc',
     'CREATE INDEX annotations_doc ON annotations (fingerprint)',
@@ -5910,6 +5911,7 @@ abstract class _$AppDatabase extends GeneratedDatabase {
     entriesParent,
     entriesExt,
     entriesFp,
+    entriesUri,
     annotationsDoc,
     recentsFp,
     sessionsDoc,

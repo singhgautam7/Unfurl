@@ -99,9 +99,15 @@ class ReadAloud extends ChangeNotifier {
         playing = false;
         notifyListeners();
       case 'ttsError':
+        // Any error ends playback: a queued sentence would otherwise wait forever.
         if (e.$2 == 'unavailable') {
           error = 'No text-to-speech engine is set up on this phone.';
+        } else if (playing) {
+          error = 'Read aloud stopped: the speech engine reported a problem.';
+        }
+        if (playing || e.$2 == 'unavailable') {
           playing = false;
+          _utterance++;
           notifyListeners();
         }
     }

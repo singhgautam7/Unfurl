@@ -367,6 +367,10 @@ class _Daily extends StatelessWidget {
             gap: 2,
             radius: 3,
             semanticLabel: 'Daily reading, last 30 days: ${total == 0 ? 'none' : formatMinutes(total * 60000)}',
+            tips: <String>[
+              for (int i = 0; i < 30; i++)
+                barTip(formatWeekday(first.add(Duration(days: i)), now: b.today), b.last30[i]),
+            ],
           ),
           if (total > 0)
             Text(

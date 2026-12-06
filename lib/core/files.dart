@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:pdfrx/pdfrx.dart';
 
+import '../formats/format_problem.dart';
 import 'platform/platform.dart';
 
 /// Reads a document through the descriptor Android handed over, with
@@ -24,16 +25,35 @@ abstract final class Files {
     }
   }
 
-  /// The whole file, read off the UI isolate.
-  static Future<Uint8List?> readAll(String uri) => withFd<Uint8List>(uri, (Fd fd) => Isolate.run(fd.readAll));
+  /// The largest file the readers parse in memory (a parse holds about three
+  /// copies). ponytail: a ceiling of 200 MB; streamed zip reading (central
+  /// directory, entry by entry through `pread`) would lift it.
+  static const int parseCap = 200 * 1024 * 1024;
+
+  /// Throws [ProblemKind.tooLarge] for a file above [cap].
+  static void checkSize(int size, {int cap = parseCap}) {
+    if (size > cap) throw FormatProblem(ProblemKind.tooLarge, Files.size(size));
+  }
+
+  /// The whole file, read off the UI isolate. Throws [FormatProblem] (too
+  /// large) above [parseCap], before anything is read.
+  static Future<Uint8List?> readAll(String uri) => withFd<Uint8List>(uri, (Fd fd) {
+    checkSize(fd.length);
+    return Isolate.run(fd.readAll);
+  });
 
   /// A file's identity: size plus hashes of its first and last 64 KB. A file
   /// that moves, or whose folder is granted again, keeps its fingerprint and
   /// with it the reading position and every highlight (data rule 2).
-  static Future<String?> fingerprint(String uri) =>
-      withFd<String>(uri, (Fd fd) => Isolate.run(() => fingerprintOf(fd.length, fd.read)));
+  /// Null for an empty file (and when access is gone): every empty file would
+  /// share one identity, and it isn't a document.
+  static Future<String?> fingerprint(String uri) => withFd<String?>(
+    uri,
+    (Fd fd) => fd.length == 0 ? Future<String?>.value() : Isolate.run(() => fingerprintOf(fd.length, fd.read)),
+  );
 
-  static String fingerprintOf(int size, Uint8List Function(int position, int length) read) {
+  static String? fingerprintOf(int size, Uint8List Function(int position, int length) read) {
+    if (size == 0) return null;
     const int chunk = 64 * 1024;
     final Uint8List head = read(0, chunk);
     final Uint8List tail = read(size > chunk ? size - chunk : 0, chunk);

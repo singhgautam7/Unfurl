@@ -12,7 +12,13 @@ import 'reader_style.dart';
 /// One table cell on a fragment: its text laid out at the column width, where
 /// it sits (fragment coordinates), and where its text starts in the block.
 class TableCell {
-  TableCell({required this.painter, required this.rect, required this.start, required this.length});
+  TableCell({
+    required this.painter,
+    required this.rect,
+    required this.start,
+    required this.length,
+    this.runs = const <Inline>[],
+  });
 
   final TextPainter painter;
 
@@ -20,6 +26,9 @@ class TableCell {
   final Rect rect;
   final int start;
   final int length;
+
+  /// The cell's inline runs, for the link under a tap.
+  final List<Inline> runs;
 
   int get end => start + length;
 }
@@ -179,7 +188,7 @@ class Fragment {
       for (final TextBox box in painter!.getBoxesForSelection(
         TextSelection(baseOffset: _toPainter(s), extentOffset: _toPainter(e)),
       ))
-        box.toRect().shift(rect.topLeft),
+        box.toRect().shift(rect.topLeft - _scrolled),
     ];
   }
 
@@ -217,7 +226,14 @@ class Fragment {
     final int? o = offsetAt(page);
     if (o == null) return null;
     int at = 0;
-    for (final Inline r in block.runs) {
+    List<Inline> runs = block.runs;
+    if (cells != null) {
+      final TableCell? c = cells!.where((TableCell c) => o >= c.start && o < c.end).firstOrNull;
+      if (c == null) return null;
+      runs = c.runs;
+      at = c.start;
+    }
+    for (final Inline r in runs) {
       if (o >= at && o < at + r.text.length) return r.href;
       at += r.text.length;
     }
@@ -457,6 +473,18 @@ class ReaderLayoutCache {
   Layout? get parked => _layout;
 }
 
+final Expando<Set<(int, int)>> _openers = Expando<Set<(int, int)>>('chapterOpeners');
+
+/// The headings that open a chapter (the first block of a chapter, when it is
+/// a heading): the text under one starts lower, as in a printed book.
+Set<(int, int)> chapterOpeners(ReadingDocument doc) => _openers[doc] ??= <(int, int)>{
+  for (final Chapter c in doc.chapters)
+    if (c.section < doc.sections.length &&
+        c.block < doc.sections[c.section].blocks.length &&
+        doc.sections[c.section].blocks[c.block].kind == BlockKind.heading)
+      (c.section, c.block),
+};
+
 /// Lays sections out into pages of a given size and style.
 class Layout {
   Layout({required this.doc, required this.style, required this.pageSize, required this.images, this.before});
@@ -647,14 +675,17 @@ class Layout {
     }
 
     final Set<(int, int)> chapterStarts = doc.chapterBlocks;
+    final Set<(int, int)> openers = chapterOpeners(doc);
     for (int i = 0; i < blocks.length; i++) {
       final Block b = blocks[i];
       final Block? prev = i > 0 ? blocks[i - 1] : before;
-      double gap() => cur.isEmpty ? 0 : style.spaceBefore(b, prev);
+      double gap() => cur.isEmpty ? 0 : style.spaceBefore(b, prev, opens: i > 0 && openers.contains((s, i - 1)));
       // A chapter that starts inside a section (a TOC entry mid file, a
       // heading chapter in Markdown) starts on a new page.
       // (A page holding only headings so far, a book title, keeps them.)
       if (chapterStarts.contains((s, i)) && cur.any((Fragment f) => f.block.kind != BlockKind.heading)) newPage();
+      // A block that asks for its own page (a PDF's epigraph or contents, a page break) gets one.
+      if (b.breakBefore && cur.isNotEmpty) newPage();
       // Text with nothing to show never opens a page: no blank last page,
       // no empty lines at a page's top.
       final bool blank =
@@ -702,7 +733,7 @@ class Layout {
               b,
               from,
               to,
-              Offset(inset, 0),
+              Offset(style.directionFor(b) == TextDirection.rtl ? 0 : inset, 0),
               w - inset,
               first ? style.indentFor(b, prev) : 0,
               bullet: first,
@@ -719,7 +750,12 @@ class Layout {
                 following != null &&
                 following.kind != BlockKind.heading &&
                 !chapterStarts.contains((s, i + 1)) &&
-                y + g + ph + style.spaceBefore(following, b) + 2 * style.size * style.lineHeight > h + 0.5;
+                y +
+                        g +
+                        ph +
+                        style.spaceBefore(following, b, opens: openers.contains((s, i))) +
+                        2 * style.size * style.lineHeight >
+                    h + 0.5;
             if (lonely) {
               probe.dispose();
               newPage();
@@ -777,7 +813,7 @@ class Layout {
               b,
               from,
               split,
-              Offset(inset, 0),
+              Offset(style.directionFor(b) == TextDirection.rtl ? 0 : inset, 0),
               w - inset,
               first ? style.indentFor(b, prev) : 0,
               bullet: first,
@@ -889,13 +925,28 @@ class Layout {
       starts.add(row);
       at += 1;
     }
+    final List<int> aligns = b.aligns ?? const <int>[];
+    TextAlign alignOf(int c) => switch (c < aligns.length ? aligns[c] : 0) {
+      1 => TextAlign.center,
+      2 => TextAlign.end,
+      _ => TextAlign.start,
+    };
     final List<List<TextPainter>> painters = <List<TextPainter>>[
       for (int r = 0; r < rows.length; r++)
         <TextPainter>[
           for (int c = 0; c < rows[r].length; c++)
             TextPainter(
-              text: TextSpan(text: rows[r][c], style: r == 0 ? head : st),
-              textDirection: TextDirection.ltr,
+              text: TextSpan(
+                style: r == 0 ? head : st,
+                children: b.cells == null
+                    ? <InlineSpan>[TextSpan(text: readable(rows[r][c]))]
+                    : <InlineSpan>[
+                        for (final Inline run in b.cells![r][c])
+                          TextSpan(text: readable(run.text), style: _runStyle(r == 0 ? head : st, run)),
+                      ],
+              ),
+              textAlign: alignOf(c),
+              textDirection: directionOf(rows[r][c]),
             )..layout(),
         ],
     ];
@@ -919,7 +970,9 @@ class Layout {
     final double tableW = widths.fold<double>(0, (double a, double x) => a + x);
     for (final List<TextPainter> row in painters) {
       for (int c = 0; c < row.length; c++) {
-        row[c].layout(maxWidth: math.max(1, widths[c] - padX * 2));
+        // Filled to the column, so a column's alignment is relative to its own width.
+        final double inner = math.max(1, widths[c] - padX * 2);
+        row[c].layout(minWidth: inner, maxWidth: inner);
       }
     }
     final List<double> heights = <double>[
@@ -959,6 +1012,7 @@ class Layout {
               rect: Rect.fromLTWH(cx + padX, cy + padY, tp.width, tp.height),
               start: starts[r][c],
               length: rows[r][c].length,
+              runs: b.cells?[r][c] ?? const <Inline>[],
             ),
           );
           cx += widths[c];
@@ -1006,13 +1060,15 @@ class Layout {
     required bool bullet,
   }) {
     final FragmentText t = _layText(b, from, to, width, indent, bullet: bullet);
+    final bool wide = b.kind == BlockKind.code && t.painter.width > width + 0.5;
     return Fragment(
       section: s,
       blockIndex: i,
       block: b,
       start: from,
       end: to,
-      rect: Rect.fromLTWH(origin.dx, origin.dy, width, t.painter.height),
+      rect: Rect.fromLTWH(origin.dx, origin.dy, wide ? t.painter.width : width, t.painter.height),
+      scroll: wide ? ValueNotifier<double>(0) : null,
       text: t,
       lay: (Fragment f) {
         _live.add(f);
@@ -1032,8 +1088,42 @@ class Layout {
   @visibleForTesting
   static const int maxLive = 600;
 
+  /// The blocks that open a chapter (by identity): centred, size capped.
+  late final Set<Block> _openerBlocks = Set<Block>.identity()
+    ..addAll(<Block>[for (final (int s, int i) in chapterOpeners(doc)) doc.sections[s].blocks[i]]);
+
+  final Map<Block, TextStyle> _openerStyles = Map<Block, TextStyle>.identity();
+
+  /// A chapter-opening heading's style: its own size, stepped down by
+  /// [ReaderStyle.openerStep] until the heading plus the opening margin fits in
+  /// [ReaderStyle.openerMaxShare] of the page, never below
+  /// [ReaderStyle.openerFloor] times the body size (then it wraps). Depends only on the block, the
+  /// style and the page size, so every layout of it, and the page breaks, agree.
+  TextStyle _openerStyle(Block b, double width) => _openerStyles[b] ??= () {
+    final TextStyle natural = style.styleFor(b);
+    final double from = natural.fontSize!;
+    final double floor = math.min(from, style.size * ReaderStyle.openerFloor);
+    final double margin = 2 * style.size * style.lineHeight;
+    final double limit = pageSize.height * ReaderStyle.openerMaxShare;
+    TextStyle at(double s) => natural.copyWith(fontSize: s, letterSpacing: (natural.letterSpacing ?? 0) * s / from);
+    double s = from;
+    while (true) {
+      final TextPainter tp = TextPainter(
+        text: TextSpan(text: readable(b.text), style: at(s)),
+        textAlign: TextAlign.center,
+        textDirection: style.directionFor(b),
+      )..layout(maxWidth: math.max(1, width));
+      final double h = tp.height;
+      tp.dispose();
+      if (h + margin <= limit || s <= floor) break;
+      s = math.max(floor, s * ReaderStyle.openerStep);
+    }
+    return at(s);
+  }();
+
   FragmentText _layText(Block b, int from, int to, double width, double indent, {required bool bullet}) {
-    final TextStyle base = style.styleFor(b);
+    final bool opener = _openerBlocks.contains(b);
+    final TextStyle base = opener ? _openerStyle(b, width) : style.styleFor(b);
     final List<InlineSpan> spans = <InlineSpan>[];
     final List<int> map = List<int>.filled(to - from + 1, 0);
     int render = 0;
@@ -1049,7 +1139,7 @@ class Layout {
       at = re;
       final int s0 = math.max(rs, from), e0 = math.min(re, to);
       if (s0 >= e0) continue;
-      final String slice = run.text.substring(s0 - rs, e0 - rs);
+      final String slice = readable(run.text.substring(s0 - rs, e0 - rs));
       final bool hyph = style.hyphenate && b.kind == BlockKind.paragraph && !run.mono;
       final (String text, List<int> m) = hyph
           ? Hyphenator.apply(slice)
@@ -1064,11 +1154,12 @@ class Layout {
     for (int k = 1; k < map.length; k++) {
       if (map[k] < map[k - 1]) map[k] = map[k - 1];
     }
+    final TextDirection dir = style.directionFor(b);
     final bool strut = b.kind == BlockKind.paragraph || b.kind == BlockKind.quote || b.kind == BlockKind.listItem;
     final TextPainter tp = TextPainter(
       text: TextSpan(children: spans, style: base),
-      textAlign: style.alignFor(b),
-      textDirection: TextDirection.ltr,
+      textAlign: opener ? TextAlign.center : style.alignFor(b),
+      textDirection: dir,
       strutStyle: strut ? StrutStyle.fromTextStyle(base, forceStrutHeight: true) : null,
     );
     if (indent > 0) {
@@ -1076,7 +1167,12 @@ class Layout {
         PlaceholderDimensions(size: Size(indent, 0), alignment: PlaceholderAlignment.bottom),
       ]);
     }
-    tp.layout(maxWidth: math.max(1, width));
+    // A centred heading is laid out at the full width: its alignment is relative to the painter.
+    // Code never wraps: it is as wide as its longest line and scrolls sideways (see [_text]).
+    tp.layout(
+      minWidth: opener ? math.max(1, width) : 0,
+      maxWidth: b.kind == BlockKind.code ? double.infinity : math.max(1, width),
+    );
     final List<Offset> hyphens = <Offset>[];
     final String plain = tp.plainText;
     if (plain.contains('\u00AD')) {
@@ -1098,7 +1194,7 @@ class Layout {
           text: b.ordinal != null ? '${b.ordinal}.' : '•',
           style: base.copyWith(color: style.theme.inkMuted),
         ),
-        textDirection: TextDirection.ltr,
+        textDirection: dir,
       )..layout();
     }
     return FragmentText(
@@ -1133,3 +1229,21 @@ class Layout {
     return t;
   }
 }
+
+final RegExp _unsupported = RegExp('[\uFFFE\u2010\u2011\u2012\u2007\u202F]');
+
+/// [text] with the characters the reading fonts lack swapped for look-alikes of the same length,
+/// so offsets (and locators) stay one to one. PDFium reports a hyphen inside a word as U+FFFE;
+/// Instrument Sans and Atkinson have no U+2010 to U+2012, Literata no U+2011. The document itself
+/// keeps the original text.
+String readable(String text) => text.replaceAllMapped(_unsupported, (Match m) {
+  switch (m[0]) {
+    case '\u2012':
+      return '\u2013';
+    case '\u2007':
+    case '\u202F':
+      return ' ';
+    default:
+      return '-';
+  }
+});

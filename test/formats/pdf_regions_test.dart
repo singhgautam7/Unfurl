@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:unfurl/core/locator.dart';
 import 'package:unfurl/formats/pdf/pdf_reflow.dart';
 import 'package:unfurl/formats/reading_document.dart';
 
@@ -165,5 +166,46 @@ void main() {
         if (b.kind.name == 'listItem') b.text,
     ];
     expect(items, <String>['First item that wraps onto a second line.', 'Second item.']);
+  });
+
+  test('a figure after the last line of text is anchored there, so the page start resolves to the first block', () {
+    final PdfPageInput pg = page(
+      <(String, double, double)>[
+        ('Opening paragraph of the chapter, a long line.', 10, 290),
+        ('Second short paragraph ends here.', 10, 270),
+      ],
+      regions: <double>[20, 150, 180, 60],
+    );
+    final doc = PdfReflow.analyse(
+      <PdfPageInput>[pg],
+      title: 't',
+      images: <String, Uint8List>{PdfReflow.regionKey(1, 0): Uint8List(1)},
+    );
+    final List<Block> blocks = doc.sections.expand((Section s) => s.blocks).toList();
+    expect(blocks.last.kind, BlockKind.image);
+    expect(blocks.last.source!.start, greaterThan(0), reason: 'not the page start');
+    expect(const Locator(page: 1, pageStart: 0).resolveIn(doc), (0, 0, 0));
+  });
+
+  test('a picture does not cut through a text line: the edge backs off', () {
+    // 'H' is 8 tall, 'p' reaches 40 below the line top: the line box is 200..160.
+    // A wide line (not a label), ending in a 'p' that reaches 40 below the line top.
+    const String text = 'Hxxxxxxxxxxp\n';
+    final List<double> rects = <double>[
+      for (int i = 0; i < 12; i++) ...<double>[10 + i * 6, 200, 15 + i * 6, i == 11 ? 160 : 192],
+      0, 0, 0, 0, //
+    ];
+    final PdfPageInput p = PdfPageInput(text: text, rects: rects, width: 200, height: 300);
+    // Ink from y 148 (PDF 152) down: it grows up into the bottom of the line's box.
+    final Uint8List px = Uint8List(200 * 300 * 4)..fillRange(0, 200 * 300 * 4, 255);
+    for (int y = 148; y < 220; y++) {
+      for (int x = 10; x < 60; x++) {
+        final int i = (y * 200 + x) * 4;
+        px[i] = px[i + 1] = px[i + 2] = 30;
+      }
+    }
+    final List<double> r = PdfReflow.findRegions(p, px, 200, 300);
+    expect(r.length, 4);
+    expect(r[1], lessThanOrEqualTo(160), reason: 'the region top clears the line (bottom 160)');
   });
 }

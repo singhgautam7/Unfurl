@@ -33,6 +33,19 @@ class Recorder extends QueryInterceptor {
 const Set<String> big = <String>{'entries', 'annotations', 'reading_sessions', 'book_days'};
 
 void main() {
+  test('Library.touch and the image viewer look an entry up by uri through an index', () async {
+    final AppDatabase db = AppDatabase(NativeDatabase.memory());
+    final List<QueryRow> plan = await db
+        .customSelect(
+          'EXPLAIN QUERY PLAN SELECT * FROM entries WHERE uri = ?',
+          variables: <Variable<Object>>[const Variable<Object>('content://x')],
+        )
+        .get();
+    final String d = plan.map((QueryRow r) => r.read<String>('detail')).join(' | ');
+    expect(d, contains('USING INDEX entries_uri'), reason: d);
+    await db.close();
+  });
+
   testWidgets('the queries behind Home, Library, Notes, Insights and tracking use indexes', (
     WidgetTester tester,
   ) async {

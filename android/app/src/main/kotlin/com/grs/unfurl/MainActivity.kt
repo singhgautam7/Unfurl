@@ -2,6 +2,7 @@ package com.grs.unfurl
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
@@ -91,20 +92,21 @@ class MainActivity : FlutterActivity() {
         try {
             when (call.method) {
                 "pickFile" -> {
-                    pending = result
+                    takePending(result)
                     val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     call.argument<List<String>>("mimes")?.let { pick.putExtra(Intent.EXTRA_MIME_TYPES, it.toTypedArray()) }
                     call.argument<String>("initial")?.let { pick.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Sources.documentUri(it)) }
                     startActivityForResult(pick, PICK_FILE)
                 }
                 "pickFolder" -> {
-                    pending = result
+                    takePending(result)
                     val pick = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(TREE_FLAGS)
                     // The picker opens there (Android 8 and later).
                     call.argument<String>("initial")?.let { pick.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Sources.documentUri(it)) }
                     startActivityForResult(pick, PICK_FOLDER)
                 }
                 "releaseFolder" -> answer(result) { storage.release(call.argument<String>("uri")!!) }
+                "releaseFile" -> answer(result) { storage.releaseFile(call.argument<String>("uri")!!) }
                 "persistedFolders" -> answer(result) { contentResolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri.toString() } }
                 "stat" -> answer(result) { storage.stat(Uri.parse(call.argument<String>("uri")!!)) }
                 "openFd" -> answer(result) { storage.openFd(Uri.parse(call.argument<String>("uri")!!)) }
@@ -197,6 +199,11 @@ class MainActivity : FlutterActivity() {
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     result.success(null)
                 }
+                "lockRotation" -> {
+                    requestedOrientation = if (call.argument<Boolean>("on") == true) ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                    else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    result.success(null)
+                }
                 "brightness" -> {
                     // -1 hands brightness back to the system.
                     window.attributes = window.attributes.apply { screenBrightness = (call.argument<Double>("value") ?: -1.0).toFloat() }
@@ -214,8 +221,16 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         } catch (e: Exception) {
+            // A picker that failed to start must not stay pending.
+            if (pending === result) pending = null
             result.error("platform", e.message, null)
         }
+    }
+
+    /** A second picker call replaces the first: the first one's future is answered (null), never left hanging. */
+    private fun takePending(result: MethodChannel.Result) {
+        pending?.success(null)
+        pending = result
     }
 
     @Deprecated("Activity results")
@@ -359,6 +374,7 @@ class MainActivity : FlutterActivity() {
     /** Keeps read access across restarts; false when the sender doesn't allow it. */
     private fun persist(uri: Uri): Boolean = try {
         contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        io.execute { storage.trimFileGrants() }
         true
     } catch (_: SecurityException) {
         false

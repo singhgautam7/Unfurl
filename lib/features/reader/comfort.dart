@@ -9,6 +9,7 @@ import '../../core/theme/palette.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/theme/typography.dart';
 import '../../design_system/app_icon.dart';
+import '../../design_system/app_slider.dart';
 import '../../design_system/buttons.dart';
 import '../../design_system/option_tiles.dart';
 import '../files/files_widgets.dart';
@@ -59,7 +60,7 @@ class SleepTimer extends ChangeNotifier {
       _endsAt = null;
     } else {
       _endsAt = _clock().add(Duration(minutes: minutes));
-      _tick = Timer.periodic(const Duration(seconds: 1), (_) => _onTick());
+      _tick = Timer.periodic(Motion.clockTick, (_) => _onTick());
     }
     notifyListeners();
   }
@@ -533,11 +534,11 @@ Future<void> showComfortSheet(
                       ),
                     ],
                   ),
-                  Slider(
+                  AppSlider(
                     value: t.indexOf(auto.seconds).clamp(0, t.length - 1).toDouble(),
                     max: (t.length - 1).toDouble(),
                     divisions: t.length - 1,
-                    semanticFormatterCallback: (double v) => 'Every ${t[v.round()]} seconds',
+                    semanticValue: (double v) => 'Every ${t[v.round()]} seconds',
                     onChanged: (double v) => auto.setSeconds(t[v.round()]),
                   ),
                 ],

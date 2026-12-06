@@ -53,6 +53,15 @@ const List<String> kMonthsLong = <String>[
   'December',
 ];
 
+const List<String> kWeekdaysShort = <String>['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+/// A bar's popup line: "Tue, 3 Dec · 42 min read". [minutes] is a bar's value in minutes.
+String barTip(String when, int minutes) =>
+    '$when · ${minutes == 0 ? 'no reading' : '${formatMinutes(minutes * 60000)} read'}';
+
+/// "Tue, 3 Dec" (with the year outside [now]'s).
+String formatWeekday(DateTime d, {DateTime? now}) => '${kWeekdaysShort[d.weekday - 1]}, ${formatDay(d, now: now)}';
+
 /// "4 Oct", "4 Oct 2025" outside this year.
 String formatDay(DateTime d, {DateTime? now}) => d.year == (now ?? DateTime.now()).year
     ? '${d.day} ${kMonths[d.month - 1]}'
@@ -288,9 +297,11 @@ class ChartData {
     required this.range,
     this.highlight,
     this.caption,
+    this.tips,
   });
 
   final List<int> values;
+  final List<String>? tips;
   final List<String> labels;
   final int? highlight;
   final String total;
@@ -399,6 +410,13 @@ final FutureProvider<ChartData> chartProvider = FutureProvider<ChartData>((Ref r
         total: formatMinutes(total),
         range: formatRange(from, to),
         caption: total == 0 ? null : average,
+        tips: <String>[
+          for (int i = 0; i < 7; i++)
+            barTip(
+              formatWeekday(from.add(Duration(days: i)), now: today),
+              (msOn(from.add(Duration(days: i))) / 60000).round(),
+            ),
+        ],
       );
     case ChartRange.month:
       return ChartData(
@@ -408,6 +426,13 @@ final FutureProvider<ChartData> chartProvider = FutureProvider<ChartData>((Ref r
         total: formatMinutes(total),
         range: '${kMonths[from.month - 1]} ${from.year}',
         caption: total == 0 ? null : average,
+        tips: <String>[
+          for (int i = 0; i < dayCount; i++)
+            barTip(
+              formatWeekday(from.add(Duration(days: i)), now: today),
+              (msOn(from.add(Duration(days: i))) / 60000).round(),
+            ),
+        ],
       );
     case ChartRange.year:
       final List<int> hours = List<int>.filled(12, 0);
@@ -426,6 +451,10 @@ final FutureProvider<ChartData> chartProvider = FutureProvider<ChartData>((Ref r
         total: '${(total / 3600000).round()} h',
         range: '${from.year}',
         caption: total == 0 ? null : 'Hours per month. Most in ${kMonthsLong[most]}.',
+        tips: <String>[
+          for (int m = 0; m < 12; m++)
+            '${kMonthsLong[m]} ${from.year} · ${hours[m] == 0 ? 'under 1 h' : '${hours[m]} h'} read',
+        ],
       );
   }
 });

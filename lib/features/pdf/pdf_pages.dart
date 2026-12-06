@@ -191,6 +191,9 @@ class PdfPagesState extends State<PdfPages> with TickerProviderStateMixin {
 
   double get _maxY => math.max(0, _total * _scale - _view.height);
 
+  /// The end of the document is on screen: the last page is showing and the view can't go further down.
+  bool get atEnd => widget.paged ? _page + (spread ? 1 : 0) >= _count : _page >= _count && -_t.dy >= _maxY - 1;
+
   void _setY(double y) {
     final double s = _scale;
     _set(s, _clamp(Offset(_t.dx, -y), s));
@@ -500,8 +503,9 @@ class PdfPagesState extends State<PdfPages> with TickerProviderStateMixin {
     );
   }
 
-  /// Scrolls (or turns) to page [page], [fraction] down it.
-  void goTo(int page, {double fraction = 0, bool animate = false}) {
+  /// Scrolls (or turns) to page [page], [fraction] down it. [line] is how far down the view that point
+  /// sits (a relayout keeps `focus()`'s line, a third down; a jump puts it at the top).
+  void goTo(int page, {double fraction = 0, bool animate = false, double? line}) {
     if (widget.paged) {
       if (!_pager.hasClients) return;
       final int index = _spread ? (page - 1) ~/ 2 : page - 1;
@@ -519,7 +523,7 @@ class PdfPagesState extends State<PdfPages> with TickerProviderStateMixin {
     _stopMotion();
     final double s = _scale;
     final int p = page.clamp(1, _count);
-    final double y = _tops[p - 1] + _heights[p - 1] * fraction - widget.topInset;
+    final double y = _tops[p - 1] + _heights[p - 1] * fraction - (line ?? widget.topInset) / s;
     _set(s, _clamp(Offset(_t.dx, -y * s), s));
   }
 
@@ -576,11 +580,12 @@ class PdfPagesState extends State<PdfPages> with TickerProviderStateMixin {
       if (relayout || view != _view) {
         // A rotation or a crop keeps the reader on the same line.
         final (int, double)? keep = _tops.isEmpty || !_restored ? null : focus();
+        final double third = widget.topInset + (view.height - widget.topInset) / 3;
         _view = view;
         if (relayout) _layout(box.maxWidth);
         if (keep != null) {
           SchedulerBinding.instance.addPostFrameCallback((_) {
-            if (mounted) goTo(keep.$1, fraction: keep.$2);
+            if (mounted) goTo(keep.$1, fraction: keep.$2, line: third);
           });
         }
         _measureRange();
@@ -818,10 +823,23 @@ class _PageTileState extends State<_PageTile> {
     super.didUpdateWidget(old);
     // Zoomed back out, or a new look: the sharp tile no longer applies.
     if (widget.visibleRegion == null || old.look != widget.look || old.size != widget.size) {
-      _tile = null;
-      _tileRegion = null;
+      _setTile(null, null);
       _asked = null;
     }
+  }
+
+  @override
+  void dispose() {
+    _setTile(null, null);
+    super.dispose();
+  }
+
+  /// The sharp tile is this state's own handle: the renderer's cache frees its images when it is over budget,
+  /// possibly while one is still on screen.
+  void _setTile(ui.Image? clone, Rect? region) {
+    _tile?.dispose();
+    _tile = clone;
+    _tileRegion = region;
   }
 
   void _askSharp(Rect region, double dpr) {
@@ -842,10 +860,7 @@ class _PageTileState extends State<_PageTile> {
       widget.renderer.render(widget.page, px, PageLook(paper: widget.look.paper, ink: widget.look.ink, crop: sub)).then(
         (ui.Image? t) {
           if (!mounted || t == null || _asked != region) return;
-          setState(() {
-            _tile = t;
-            _tileRegion = region;
-          });
+          setState(() => _setTile(t.clone(), region));
         },
       ),
     );

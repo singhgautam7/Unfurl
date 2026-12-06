@@ -78,4 +78,20 @@ void main() {
     expect(p(FileAccess.unknown).canShowFolder, isFalse);
     expect(p(FileAccess.gone, at: 'primary:Docs/x.pdf').canAllow, isFalse);
   });
+
+  test('locationLabel', () {
+    const String tree =
+        'content://com.android.externalstorage.documents/tree/primary%3ADownload%2FBook/document/primary%3ADownload%2FBook%2Fa.epub';
+    expect(locationLabel(uri: tree), 'Download/Book');
+    expect(locationLabel(uri: 'content://x/1', docId: 'primary:Download/a.pdf'), 'Downloads');
+    expect(locationLabel(uri: 'content://x/1', docId: 'primary:a.pdf'), 'Internal storage');
+    expect(locationLabel(docId: '1A2B-3C4D:Books/a.epub'), 'SD card · Books');
+    expect(locationLabel(uri: 'file:///storage/emulated/0/Documents/a.pdf'), 'Documents');
+    expect(locationLabel(uri: 'content://com.android.providers.downloads.documents/document/msf%3A12'), 'Downloads');
+    expect(
+      locationLabel(uri: 'content://com.whatsapp.provider.media/item/7', sender: 'WhatsApp'),
+      'Shared from WhatsApp',
+    );
+    expect(locationLabel(uri: 'content://com.x/item/7'), 'Opened from another app');
+  });
 }

@@ -127,6 +127,8 @@ abstract final class AppIcons {
   static const IconData block = IconData(0xf08c, fontFamily: _family); // block
   static const IconData shieldLock = IconData(0xf686, fontFamily: _family); // shield_lock
   static const IconData smartphone = IconData(0xe7ba, fontFamily: _family); // smartphone
+  static const IconData screenLockRotation = IconData(0xf2d6, fontFamily: _family); // screen_lock_rotation
+  static const IconData pinDrop = IconData(0xe55e, fontFamily: _family); // pin_drop
   static const IconData sdCard = IconData(0xe623, fontFamily: _family); // sd_card
   static const IconData usb = IconData(0xe1e0, fontFamily: _family); // usb
   static const IconData download = IconData(0xf090, fontFamily: _family); // download

@@ -119,9 +119,11 @@ class _ComicsScreenState extends ConsumerState<ComicsScreen> with WidgetsBinding
   }
 
   Future<void> _open() async {
+    ComicArchive? opened;
     try {
-      final ComicArchive c = await ComicArchive.open(doc.ref.uri);
+      final ComicArchive c = opened = await ComicArchive.open(doc.ref.uri);
       if (!mounted) return unawaited(c.close());
+      if (c.pages.isEmpty) throw const FormatProblem(ProblemKind.unsupported, 'No pages in this archive');
       final ComicPages pages = ComicPages(c, doc.fingerprint);
       final int? saved = doc.resume?.page;
       _page = ((saved ?? 1) - 1).clamp(0, c.pages.length - 1);
@@ -151,7 +153,10 @@ class _ComicsScreenState extends ConsumerState<ComicsScreen> with WidgetsBinding
           }),
         );
       }
-    } on FormatProblem catch (p) {
+    } catch (e) {
+      // Whatever went wrong, the archive's descriptor is released and the problem state shows.
+      if (_archive == null) unawaited(opened?.close());
+      final FormatProblem p = e is FormatProblem ? e : const FormatProblem(ProblemKind.damaged, 'Unreadable archive');
       unawaited(_library.unreadable(doc.fingerprint));
       if (mounted) setState(() => _problem = p);
     }
@@ -286,6 +291,11 @@ class _ComicsScreenState extends ConsumerState<ComicsScreen> with WidgetsBinding
     onDelete: _removeBookmark,
     onAdd: _addBookmark,
   );
+
+  Future<void> _goToSheet() async {
+    final int? to = await showGoToSheet(context, current: _page + 1, pages: _count);
+    if (to != null && to - 1 != _page) _jump(to - 1);
+  }
 
   Future<void> _overflow(BuildContext anchor) async {
     final String? choice = await showAppMenu<String>(
@@ -439,8 +449,7 @@ class _ComicsScreenState extends ConsumerState<ComicsScreen> with WidgetsBinding
                         return AppIconButton(
                           icon: bookmark != null ? AppIcons.bookmark : AppIcons.bookmarkAdd,
                           fill: bookmark != null,
-                          tint: bookmark != null ? c.primary : null,
-                          filled: false,
+                          active: bookmark != null,
                           semanticLabel: bookmark != null ? 'Remove bookmark' : 'Bookmark this page',
                           onPressed: _toggleBookmark,
                         );
@@ -448,14 +457,12 @@ class _ComicsScreenState extends ConsumerState<ComicsScreen> with WidgetsBinding
                     ),
                     AppIconButton(
                       icon: AppIcons.displaySettings,
-                      filled: false,
                       semanticLabel: 'Comic settings',
                       onPressed: () => showComicSettings(context, rtl: _rtl, onRtl: _setRtl),
                     ),
                     Builder(
                       builder: (BuildContext b) => AppIconButton(
                         icon: AppIcons.moreVert,
-                        filled: false,
                         semanticLabel: 'More options',
                         onPressed: () => _overflow(b),
                       ),
@@ -472,8 +479,17 @@ class _ComicsScreenState extends ConsumerState<ComicsScreen> with WidgetsBinding
                 visible: _chrome,
                 fromTop: false,
                 child: ReaderBottomBar(
-                  padding: const EdgeInsets.only(top: Space.md),
                   children: <Widget>[
+                    ValueListenableBuilder<int>(
+                      valueListenable: _pageN,
+                      builder: (BuildContext context, int page, Widget? _) => BarLabels(
+                        onTap: () => unawaited(_goToSheet()),
+                        page: page + 1,
+                        pages: pages.count,
+                        noun: 'Page',
+                        percent: (pages.count <= 1 ? 0 : page / (pages.count - 1) * 100).round(),
+                      ),
+                    ),
                     ValueListenableBuilder<int>(
                       valueListenable: _pageN,
                       builder: (BuildContext context, int page, Widget? _) =>

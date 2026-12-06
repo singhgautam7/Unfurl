@@ -116,7 +116,7 @@ void main() {
 
     // Scrolling with a selection: the handles ride with the text.
     final Offset before = tester.getTopLeft(find.byType(SelectionHandle).last);
-    await tester.drag(find.byType(ListView), const Offset(0, -100));
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -100));
     await tester.pumpAndSettle();
     final Offset after = tester.getTopLeft(find.byType(SelectionHandle).last);
     expect(after.dy, lessThan(before.dy - 40));

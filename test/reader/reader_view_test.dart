@@ -106,8 +106,14 @@ void main() {
     final ReaderController c = book(start: (0, 40, 0));
     await tester.pumpWidget(view(c, layout: ReaderLayout.scroll));
     await tester.pumpAndSettle();
-    // Paragraphs are 464px here: paragraph 40 starts near 18,500.
-    expect(tester.state<ScrollableState>(find.byType(Scrollable).first).position.pixels, greaterThan(17000));
+    // The list is built around the place: paragraph 40 is what shows, not the top of the book.
+    final Finder blocks = find.byWidgetPredicate((Widget w) => w.runtimeType.toString() == '_ScrollBlock');
+    final Element top = blocks.evaluate().firstWhere((Element e) {
+      final Rect r = tester.getRect(find.byElementPredicate((Element x) => x == e));
+      return r.top <= 1 && r.bottom > 1;
+    });
+    // ignore: avoid_dynamic_calls
+    expect((top.widget as dynamic).block as int, inInclusiveRange(39, 40));
     expect(c.position.$2, inInclusiveRange(39, 40));
   });
 

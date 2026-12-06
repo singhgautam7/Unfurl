@@ -374,6 +374,10 @@ def make_text():
         'def unfurl(page):\n    return [line.strip() for line in page]\n')
 
 
+def make_markdown():
+    open(os.path.join(OUT, 'markdown-tour.md'), 'w').write("# Markdown tour\n\nA paragraph that is hard-wrapped\nacross two lines, with *emphasis*, **strong**, `inline code`, ~~strike~~ and a\n[link](https://example.org/tour) in it.  \nA hard break above (two trailing spaces), then more text.\n\nSecond paragraph, after a blank line.\n\n## Lists\n\n- First item\n- Second item with a child\n  - Nested one\n  - Nested two\n    - Deeper\n- Third item\n\n1. One\n2. Two\n   1. Two point one\n3. Three\n\n- [x] Done task\n- [ ] Open task\n\n## Code\n\n```dart\nvoid main() {\n  print('a long line that should scroll sideways rather than wrap, and keep going and going');\n}\n```\n\n    indented code\n    second line\n\n## Quote\n\n> A quote that wraps\n> over two source lines.\n>\n> > Nested quote.\n\n## Table\n\n| Book | Pages | Notes |\n|:-----|------:|-------|\n| Persuasion | 249 | late |\n| Emma | 474 | long |\n\n## Images\n\n![Local figure](figure-1.png)\n\n![Missing picture](nowhere.png)\n\n---\n\nLast paragraph.\n")
+
+
 def make_images():
     im = Image.new('RGB', (900, 1200), (250, 250, 247))
     d = ImageDraw.Draw(im)
@@ -550,6 +554,9 @@ def v3():
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--md']:
+        make_markdown()
+        sys.exit(0)
     if sys.argv[1:] == ['--v3']:
         v3()
         sys.exit(0)
@@ -563,5 +570,6 @@ if __name__ == '__main__':
     make_pptx()
     make_sheets()
     make_text()
+    make_markdown()
     make_images()
     print(sorted(os.listdir(OUT)))

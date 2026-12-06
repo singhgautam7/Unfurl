@@ -26,7 +26,7 @@ import '../../design_system/app_icon.dart';
 import '../../design_system/app_menu.dart';
 import '../../design_system/app_snackbar.dart';
 import '../../design_system/buttons.dart';
-import '../../design_system/containers.dart' show SectionHeader;
+import '../../design_system/containers.dart' show PressableRow;
 import '../../design_system/covers.dart';
 import '../../design_system/search_field.dart';
 import '../../formats/format_registry.dart';
@@ -45,6 +45,11 @@ import 'read_aloud.dart';
 import 'reading_prefs.dart';
 import 'sheets.dart';
 
+/// Reading progress, 0..1, from pages: [offset] is the share of [page] already read, or 1 once the end is on
+/// screen. Page view and Reader mode both use it, so one place is one percent.
+double pageProgress(int page, int pages, double offset, {bool atEnd = false}) =>
+    atEnd ? 1.0 : ((page - 1 + offset) / math.max(1, pages)).clamp(0.0, 1.0);
+
 /// Reader mode, for every format that has it. One implementation of the
 /// chrome, selection, highlights, notes, bookmarks, search, read aloud and
 /// position, whichever file the [ReadingDocument] came from.
@@ -60,6 +65,7 @@ class ReaderScaffold extends ConsumerStatefulWidget {
     this.overlay,
     this.approximate = false,
     this.layoutCache,
+    this.ownsWindow = true,
     super.key,
   });
 
@@ -89,6 +95,10 @@ class ReaderScaffold extends ConsumerStatefulWidget {
 
   /// Keeps the laid-out pages while Reader mode is hidden (see [ReaderLayoutCache]).
   final ReaderLayoutCache? layoutCache;
+
+  /// Sets and clears keep-screen-on, volume keys, brightness and the system
+  /// UI mode. False when a parent screen (PDF, DOCX, slides) owns them.
+  final bool ownsWindow;
 
   @override
   ConsumerState<ReaderScaffold> createState() => ReaderScaffoldState();
@@ -128,13 +138,22 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
   int? _sleepChapter;
   String? _backChip;
   (int, int, int)? _backTo;
+
+  /// The place the chip returns to is later in the book than where the jump landed (arrow after the label).
+  bool _backAhead = false;
+
+  /// A new key per jump: a chip that already faded must show again, and each jump restarts its time.
+  int _backSeq = 0;
   int? _sizeChip;
   // Search.
   bool _searching = false;
+  final TextEditingController _searchText = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   String _query = '';
   List<int> _hits = const <int>[];
   int _hit = 0;
   bool _resultsOpen = true;
+  int _searchSeq = 0;
 
   OpenedDoc get doc => widget.doc;
   ReadingDocument get reading => widget.reading;
@@ -170,10 +189,12 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
       _refreshMarks();
     });
     final ReadingPrefs prefs = ref.read(readingPrefsProvider);
-    if (prefs.keepScreenOn) unawaited(Platform.keepScreenOn(on: true));
-    if (prefs.volumeKeys) unawaited(Platform.volumeKeys(on: true));
-    if (prefs.brightness != null) {
-      unawaited(Platform.setBrightness(prefs.brightness));
+    if (widget.ownsWindow) {
+      if (prefs.keepScreenOn) unawaited(Platform.keepScreenOn(on: true));
+      if (prefs.volumeKeys) unawaited(Platform.volumeKeys(on: true));
+      if (prefs.brightness != null) {
+        unawaited(Platform.setBrightness(prefs.brightness));
+      }
     }
     _volumeSub = Platform.volumeKeyPresses.listen(_onVolumeKey);
     _auto = AutoAdvance(
@@ -189,7 +210,7 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
       seconds: ComfortPrefs.seconds(ref.read(prefsProvider)),
       onTick: _tracker.activity,
     )..addListener(_onAuto);
-    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
+    if (widget.ownsWindow) unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
   }
 
   @override
@@ -200,6 +221,8 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     unawaited(_saveWords());
     _saveTimer?.cancel();
     _searchTimer?.cancel();
+    _searchText.dispose();
+    _searchFocus.dispose();
     _hideTimer?.cancel();
     unawaited(_annotationSub?.cancel());
     unawaited(_volumeSub?.cancel());
@@ -208,10 +231,12 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     _tts?.dispose();
     _auto.dispose();
     _sleep.dispose();
-    unawaited(Platform.keepScreenOn(on: false));
-    unawaited(Platform.volumeKeys(on: false));
-    unawaited(Platform.setBrightness(null));
-    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    if (widget.ownsWindow) {
+      unawaited(Platform.keepScreenOn(on: false));
+      unawaited(Platform.volumeKeys(on: false));
+      unawaited(Platform.setBrightness(null));
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
     super.dispose();
   }
 
@@ -280,21 +305,26 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
   }
 
   String get _where {
-    final (int s, int b, int _) = controller.position;
-    final SourceRef? src = reading.sections[s].blocks[b].source;
-    final String? page = src == null ? null : widget.pageLabel?.call(src);
+    final String? page = _labelOn(controller.position, controller.lastVisible);
     if (page != null) return page;
     final int c = reading.chapterAt(controller.globalIndex);
     final String title = reading.chapters[c].title;
     return title.isNotEmpty ? title : '${reading.unitLabel} ${c + 1}';
   }
 
+  /// Handed to Page view, which saves the place itself from here on.
+  bool _handedOff = false;
+
   Future<void> _save({bool force = false}) async {
     if (!mounted && !force) return;
+    // Before the start place is on screen, position is only where the reader
+    // was asked to open (page 1 for a book with no place yet): not a place to
+    // keep. A reader left behind for Page view must not write over its save.
+    if (!controller.placed || _handedOff) return;
     final (int, int, int) at = controller.position;
     if (at == _lastSaved) return;
     _lastSaved = at;
-    final double progress = controller.progress;
+    final double progress = _progressOf(at);
     await _library.savePosition(
       doc.fingerprint,
       locator: here.toJson(),
@@ -302,6 +332,20 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
       where: _where,
       mode: 'reader',
     );
+  }
+
+  @visibleForTesting
+  Future<void> saveForTest() => _save();
+
+  @visibleForTesting
+  void toPageModeForTest() => _toPageMode();
+
+  /// Back to Page view: the place is saved here once, then it is Page view's.
+  void _toPageMode() {
+    final Locator at = here;
+    unawaited(_save(force: true));
+    _handedOff = true;
+    widget.onPageMode!(at);
   }
 
   int _global((int, int, int) at) => reading.sections[at.$1].blocks[at.$2].start + at.$3;
@@ -376,10 +420,9 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
   }
 
   String _labelFor(int global) {
-    final (int s, int b, int _) = reading.positionOfIndex(global);
-    final SourceRef? src = reading.sections[s].blocks[b].source;
-    final String pct = '${(reading.progressAt(s, b, 0) * 100).round()}%';
-    final String? page = src == null ? null : widget.pageLabel?.call(src);
+    final (int s, int b, int o) = reading.positionOfIndex(global);
+    final String pct = '${(_progressOf((s, b, o)) * 100).round()}%';
+    final String? page = _labelAt(s, b, o);
     if (page != null) return page;
     final int c = reading.chapterAt(global);
     final String title = reading.chapters[c].title;
@@ -400,7 +443,7 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
             locator: l.toJson(),
             quote: Value<String>(reading.plainText.substring(sel.$1, sel.$2).trim()),
             label: Value<String>(_labelFor(sel.$1)),
-            progress: Value<double>(l.progress),
+            progress: Value<double>(_progressOf((s, b, o))),
             mode: const Value<String>('reader'),
             createdAt: DateTime.now(),
           ),
@@ -416,7 +459,7 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     } else {
       await _addHighlight(sel, color);
     }
-    setState(() {});
+    if (mounted) setState(() {});
   }
 
   Future<void> _note() async {
@@ -424,15 +467,14 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     if (sel == null) return;
     final Annotation? over = _highlightOver(sel);
     final int id = over?.id ?? await _addHighlight(sel, 0);
-    _clearSelection();
     if (!mounted) return;
+    _clearSelection();
     await _editNote(id);
   }
 
   Future<void> _editNote(int id) async {
-    final Annotation? a = (await ref.read(databaseProvider).select(ref.read(databaseProvider).annotations).get())
-        .where((Annotation x) => x.id == id)
-        .firstOrNull;
+    final AppDatabase db = ref.read(databaseProvider);
+    final Annotation? a = await (db.select(db.annotations)..where((t) => t.id.equals(id))).getSingleOrNull();
     if (a == null || !mounted) return;
     final String? text = await showNoteSheet(
       context,
@@ -528,7 +570,8 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
         await _readAloud(from: sel.$1);
       case 'search':
         _clearSelection();
-        setState(() => _searching = true);
+        _openSearch();
+        _searchText.text = text;
         _search(text);
     }
   }
@@ -572,7 +615,7 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
             locator: l.toJson(),
             quote: Value<String>(_snippet(controller.globalIndex)),
             label: Value<String>(_where),
-            progress: Value<double>(l.progress),
+            progress: Value<double>(_progressOf(controller.position)),
             mode: const Value<String>('reader'),
             createdAt: DateTime.now(),
           ),
@@ -612,21 +655,147 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     }
     final (int, int)? target = reading.anchors[href] ?? reading.anchors[href.split('#').first];
     if (target == null) return;
-    final (int, int, int) from = controller.position;
-    _jump((target.$1, target.$2, 0));
-    setState(() {
-      _backTo = from;
-      _backChip = 'Back';
-    });
+    _jumpWithBack((target.$1, target.$2, 0));
+  }
+
+  String _backText((int, int, int) from) {
+    final int? page = reading.sections[from.$1].blocks[from.$2].source?.page;
+    return page == null ? 'Go back' : 'Go back to page $page';
   }
 
   void _jumpWithBack((int, int, int) to) {
-    final (int, int, int) from = controller.position;
+    // While the chip shows (a scrubber drag jumps on every tick), "back" stays the place the jump began from.
+    final (int, int, int) from = _backChip != null ? (_backTo ?? controller.position) : controller.position;
     _jump(to);
     setState(() {
+      _backAhead = _global(from) > _global(to);
       _backTo = from;
-      _backChip = 'Back to ${_labelFor(reading.sections[from.$1].blocks[from.$2].start + from.$3).split(' · ').first}';
+      _backChip = _backText(from);
+      _backSeq++;
     });
+  }
+
+  /// Each source page's text, as global character offsets (start, end), from the blocks that begin on it.
+  late final Map<int, (int, int)> _pageSpans = () {
+    final Map<int, (int, int)> m = <int, (int, int)>{};
+    for (final Section s in reading.sections) {
+      for (final Block b in s.blocks) {
+        final int? p = b.source?.page;
+        if (p == null) continue;
+        final (int, int)? o = m[p];
+        m[p] = (o == null ? b.start : math.min(o.$1, b.start), math.max(o?.$2 ?? 0, b.start + b.text.length));
+      }
+    }
+    return m;
+  }();
+
+  /// Reading progress at [at]: from the source page when the document has pages (the same formula as Page view,
+  /// so one place is one percent in both modes), else the share of the text before it.
+  double _progressOf((int, int, int) at) {
+    final double text = reading.progressAt(at.$1, at.$2, at.$3);
+    final int? pages = _sourcePages;
+    final Block block = reading.sections[at.$1].blocks[at.$2];
+    final SourceRef? src = block.source;
+    if (pages == null || src == null) return text;
+    final int page = src.locate(at.$3).$1;
+    final (int, int)? span = _pageSpans[page];
+    final double within = span == null || span.$2 <= span.$1
+        ? 0
+        : ((block.start + at.$3 - span.$1) / (span.$2 - span.$1)).clamp(0.0, 1.0);
+    return pageProgress(page, pages, within, atEnd: text >= 0.999 || (at == controller.position && _endOnScreen));
+  }
+
+  /// The last block of the book is on screen, and nothing of it is left to turn to.
+  bool get _endOnScreen {
+    final ReaderController c = controller;
+    final int lastS = reading.sections.length - 1;
+    final (int, int, int) lv = c.lastVisible;
+    final int lastB = reading.sections[lastS].blocks.length - 1;
+    if (lv.$1 != lastS || lv.$2 != lastB) return false;
+    return c.position.$1 == lastS && c.position.$2 == lastB ||
+        (c.layoutComplete && c.totalPages > 1 && c.globalPage >= c.totalPages - 1);
+  }
+
+  /// The place at scrubber fraction [v]: the start of a page when there are pages.
+  (int, int, int) _atFraction(double v) {
+    final int? pages = _sourcePages;
+    if (pages == null) return reading.positionAt(v);
+    return Locator.fromPage(reading, (v * pages).floor().clamp(0, pages - 1) + 1, 0) ?? reading.positionAt(v);
+  }
+
+  /// The last source page, when the format has pages to name; null otherwise.
+  late final int? _sourcePages = () {
+    final String? Function(SourceRef)? label = widget.pageLabel;
+    if (label == null) return null;
+    int? last;
+    for (final Section s in reading.sections) {
+      for (final Block b in s.blocks) {
+        final SourceRef? src = b.source;
+        if (src != null && label(src) != null) last = math.max(last ?? 0, src.lastPage);
+      }
+    }
+    return last;
+  }();
+
+  /// "Go to": a source page when there are pages, else a percent.
+  Future<void> _goTo() async {
+    final int? pages = _sourcePages;
+    final int? here = pages == null
+        ? (controller.progress * 100).round()
+        : _screenPage(controller.position, controller.lastVisible);
+    final int? v = await showGoToSheet(context, pages: pages, current: here, noun: _pageNoun.toLowerCase());
+    if (v == null || !mounted) return;
+    final (int, int, int) to = pages == null
+        ? reading.positionAt(v / 100)
+        : Locator.fromPage(reading, v, 0) ?? reading.positionAt((v - 1) / pages);
+    _jumpWithBack(to);
+  }
+
+  /// The page label under character [o] of a block: a paragraph that runs onto the next page is on that page
+  /// there (Go to 100 lands mid-paragraph, and the label said 99).
+  String? _labelAt(int s, int b, int o) {
+    final SourceRef? src = reading.sections[s].blocks[b].source;
+    final String? Function(SourceRef)? label = widget.pageLabel;
+    if (src == null || label == null) return null;
+    final int page = src.locate(o).$1;
+    return label(page == src.page ? src : SourceRef(page: page));
+  }
+
+  /// A screen's page label: the first PDF page that starts on it, else the page its first line is on. Go to 16
+  /// lands on the screen where p. 16 begins, often under the last line of p. 15: that screen is p. 16.
+  String? _labelOn((int, int, int) first, (int, int, int) last) {
+    final int? p = _screenPage(first, last);
+    if (p == null || p == _pageAt(first)) return _labelAt(first.$1, first.$2, first.$3);
+    return widget.pageLabel?.call(SourceRef(page: p));
+  }
+
+  /// The source page a screen from [first] to [last] counts as (see [_labelOn]).
+  int? _screenPage((int, int, int) first, (int, int, int) last) {
+    final int? p0 = _pageAt(first), p1 = _pageAt(last);
+    if (p0 == null || p1 == null || p1 <= p0 || _startsPage(first, p0)) return p0;
+    return p0 + 1;
+  }
+
+  /// "Page" or "Slide", from the format's own label.
+  String get _pageNoun {
+    final String? sample = widget.pageLabel?.call(const SourceRef(page: 1));
+    return sample != null && sample.toLowerCase().startsWith('slide') ? 'Slide' : 'Page';
+  }
+
+  int? _pageAt((int, int, int) at) => reading.sections[at.$1].blocks[at.$2].source?.locate(at.$3).$1;
+
+  /// Whether the character at [at] is the first of source page [page] (the one before it is on another page).
+  bool _startsPage((int, int, int) at, int page) {
+    final (int s, int b, int o) = at;
+    if (o > 0) return _pageAt((s, b, o - 1)) != page;
+    final (int, int)? prev = b > 0
+        ? (s, b - 1)
+        : s > 0 && reading.sections[s - 1].blocks.isNotEmpty
+        ? (s - 1, reading.sections[s - 1].blocks.length - 1)
+        : null;
+    if (prev == null) return true;
+    final int len = reading.sections[prev.$1].blocks[prev.$2].text.length;
+    return _pageAt((prev.$1, prev.$2, len == 0 ? 0 : len - 1)) != page;
   }
 
   void _fontStep(int step) {
@@ -707,6 +876,7 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     final ReadingPrefs p = ref.read(readingPrefsProvider);
     if (p.ttsVoice != null) await Platform.setVoice(p.ttsVoice);
     await tts.start(from ?? controller.globalIndex, speed: p.ttsRate);
+    if (!mounted) return;
     _clearSelection();
     _armAutoHide();
   }
@@ -734,6 +904,11 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
 
   Timer? _searchTimer;
 
+  static const int _maxHits = 500;
+
+  /// '500+' once the scan stopped at its cap.
+  String get _hitCount => _hits.length >= _maxHits ? '$_maxHits+' : '${_hits.length}';
+
   /// Typing: the scan waits for a pause (the first query lower-cases the text
   /// once; after that a scan is an indexOf loop, capped at 500 hits).
   void _searchTyped(String q) {
@@ -743,12 +918,12 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
 
   void _search(String q) {
     _searchTimer?.cancel();
-    final String needle = q.trim().toLowerCase();
+    final String needle = foldCase(q.trim());
     final String hay = reading.lowerText;
     final List<int> hits = <int>[];
     if (needle.length >= 2) {
       int from = 0;
-      while (hits.length < 500) {
+      while (hits.length < _maxHits) {
         final int at = hay.indexOf(needle, from);
         if (at < 0) break;
         hits.add(at);
@@ -759,7 +934,10 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     setState(() {
       _query = needle;
       _hits = hits;
-      _hit = hits.isEmpty ? 0 : math.max(0, hits.indexWhere((int h) => h >= here0));
+      // The hit nearest the place: the first one from here on, else the last one before it.
+      _searchSeq++;
+      final int next = hits.indexWhere((int h) => h >= here0);
+      _hit = hits.isEmpty ? 0 : (next < 0 ? hits.length - 1 : next);
     });
     _refreshMarks();
     if (hits.isNotEmpty) {
@@ -776,7 +954,18 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     controller.goToIndex(_hits[_hit]);
   }
 
+  /// The keyboard opens once, here: the field has no autofocus, so nothing else can bring it back.
+  void _openSearch() {
+    setState(() => _searching = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _searching) _searchFocus.requestFocus();
+    });
+  }
+
   void _closeSearch() {
+    _searchTimer?.cancel();
+    dismissKeyboard();
+    _searchText.clear();
     setState(() {
       _searching = false;
       _hits = const <int>[];
@@ -839,9 +1028,8 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
 
   /// "p. 12" where the document has pages, else "34%".
   String _whereOf((int, int, int) at) {
-    final SourceRef? src = reading.sections[at.$1].blocks[at.$2].source;
-    final String? page = src == null ? null : widget.pageLabel?.call(src);
-    return page ?? '${(reading.progressAt(at.$1, at.$2, at.$3) * 100).round()}%';
+    final String? page = _labelAt(at.$1, at.$2, at.$3);
+    return page ?? '${(_progressOf(at) * 100).round()}%';
   }
 
   Future<void> exportHighlights() async {
@@ -874,14 +1062,15 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
       title: title,
       author: reading.author,
       facts: <(String, String)>[
-        ('Location', doc.ref.name),
+        ('Location', ''),
         ('Size', '${Files.size(doc.ref.size)} · ${Formats.labelOf(doc.ref.name)}'),
         ('${reading.unitLabel}s', '${reading.chapters.length}'),
-        ('Progress', '${(controller.progress * 100).round()}% · $_where'),
+        ('Progress', '${(_progressOf(controller.position) * 100).round()}% · $_where'),
         ('Highlights', '${hl.length}${notes > 0 ? ' · $notes ${notes == 1 ? 'note' : 'notes'}' : ''}'),
         ('Added', Files.when(doc.record.addedAt.millisecondsSinceEpoch)),
       ],
       highlights: hl.length,
+      ref: doc.ref,
       onExport: exportHighlights,
     );
   }
@@ -891,7 +1080,9 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
       context: context,
       anchorContext: anchor,
       entries: <AppMenuEntry<String>>[
+        if (format.search) const AppMenuEntry<String>(value: 'search', label: 'Search in book', icon: AppIcons.search),
         const AppMenuEntry<String>(value: 'info', label: 'Book info', icon: AppIcons.info),
+        const AppMenuEntry<String>(value: 'goto', label: 'Go to…', icon: AppIcons.pinDrop),
         if (format.annotations)
           const AppMenuEntry<String>(value: 'export', label: 'Export highlights', icon: AppIcons.fileExport),
         kInsightsEntry,
@@ -913,8 +1104,12 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
       ],
     );
     switch (choice) {
+      case 'search':
+        _openSearch();
       case 'info':
         await bookInfo();
+      case 'goto':
+        await _goTo();
       case 'export':
         await exportHighlights();
       case 'insights':
@@ -982,13 +1177,16 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
       onPopInvokedWithResult: (bool did, Object? _) {
         if (did) return;
         if (selecting) return _clearSelection();
-        if (_searching) return _closeSearch();
+        if (_searching) return searchBack(context, _closeSearch);
       },
       child: AnnotatedRegion<SystemUiOverlayStyle>(
         value: theme.paper.computeLuminance() > 0.4 && !_chrome || (!c.isDark && _chrome)
             ? SystemUiOverlayStyle.dark
             : SystemUiOverlayStyle.light,
         child: Scaffold(
+          // The page keeps its size under the keyboard: a shorter body would re-paginate the book under a
+          // sheet (Go to, notes), and again when the keyboard closes. Sheets lift themselves over it.
+          resizeToAvoidBottomInset: false,
           backgroundColor: theme.paper,
           body: Stack(
             children: <Widget>[
@@ -1019,9 +1217,8 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
                           onFontStep: _fontStep,
                           runningHead: _runningHead,
                           footer: ((int, int, int) at, (int, int, int) last) {
-                            final SourceRef? src = reading.sections[at.$1].blocks[at.$2].source;
-                            final String? page = src == null ? null : widget.pageLabel?.call(src);
-                            final String pct = '${(reading.progressAt(at.$1, at.$2, at.$3) * 100).round()}%';
+                            final String? page = _labelOn(at, last);
+                            final String pct = '${(_progressOf(at) * 100).round()}%';
                             return (page == null ? pct : '$page · $pct', _timeLeft(at, last));
                           },
                         ),
@@ -1052,140 +1249,157 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
                     ),
                   ),
                 ),
+              SearchStepper(
+                visible: _searching && _hits.isNotEmpty,
+                onPrevious: () => _step(-1),
+                onNext: () => _step(1),
+              ),
+              SearchResultsPanel(
+                visible: _searching && _query.length >= 2,
+                summary: _summary,
+                count: _hits.length,
+                current: _hit,
+                session: _searchSeq,
+                open: _resultsOpen,
+                onToggle: () => setState(() => _resultsOpen = !_resultsOpen),
+                itemBuilder: _hitRow,
+              ),
               // Top chrome, or the search bar.
               Positioned(
                 top: 0,
                 left: 0,
                 right: 0,
-                child: _searching
-                    ? _searchBar(c)
-                    : ChromeSlide(
-                        visible: _chrome,
-                        child: ListenableBuilder(
-                          listenable: controller,
-                          builder: (BuildContext context, Widget? _) {
-                            final Annotation? bookmark = _bookmarkHere;
-                            return ReaderTopBar(
-                              title: reading.title.isEmpty ? doc.ref.name : reading.title,
-                              subtitle: _where,
-                              onBack: () => Navigator.of(context).maybePop(),
-                              toggle: widget.onPageMode == null
-                                  ? null
-                                  : ModeToggle(
-                                      reader: true,
-                                      pageIcon: widget.pageIcon,
-                                      onChanged: (bool r) => r ? null : widget.onPageMode!(here),
-                                    ),
-                              actions: <Widget>[
-                                if (format.search)
-                                  AppIconButton(
-                                    icon: AppIcons.search,
-                                    filled: false,
-                                    semanticLabel: 'Search in book',
-                                    onPressed: () => setState(() => _searching = true),
-                                  ),
-                                if (format.annotations && widget.onPageMode == null)
-                                  AppIconButton(
-                                    icon: bookmark != null ? AppIcons.bookmark : AppIcons.bookmarkAdd,
-                                    fill: bookmark != null,
-                                    tint: bookmark != null ? c.primary : null,
-                                    filled: false,
-                                    semanticLabel: bookmark != null ? 'Remove bookmark' : 'Bookmark this page',
-                                    onPressed: _toggleBookmark,
-                                  ),
-                                Builder(
-                                  builder: (BuildContext b) => AppIconButton(
-                                    icon: AppIcons.moreVert,
-                                    filled: false,
-                                    semanticLabel: 'More options',
-                                    onPressed: () => _overflow(b),
-                                  ),
+                child: ChromeSwitch(
+                  showAlternate: _searching,
+                  alternate: SearchHeader(
+                    hint: 'Search in book',
+                    controller: _searchText,
+                    focusNode: _searchFocus,
+                    onChanged: _searchTyped,
+                    onClose: _closeSearch,
+                  ),
+                  primary: ChromeSlide(
+                    visible: _chrome,
+                    child: ListenableBuilder(
+                      listenable: controller,
+                      builder: (BuildContext context, Widget? _) {
+                        final Annotation? bookmark = _bookmarkHere;
+                        return ReaderTopBar(
+                          title: reading.title.isEmpty ? doc.ref.name : reading.title,
+                          onBack: () => Navigator.of(context).maybePop(),
+                          toggle: widget.onPageMode == null
+                              ? null
+                              : ModeToggle(
+                                  reader: true,
+                                  pageIcon: widget.pageIcon,
+                                  onChanged: (bool r) => r ? null : _toPageMode(),
                                 ),
-                              ],
-                            );
-                          },
-                        ),
-                      ),
+                          actions: <Widget>[
+                            if (format.annotations && widget.onPageMode == null)
+                              AppIconButton(
+                                icon: bookmark != null ? AppIcons.bookmark : AppIcons.bookmarkAdd,
+                                fill: bookmark != null,
+                                active: bookmark != null,
+                                semanticLabel: bookmark != null ? 'Remove bookmark' : 'Bookmark this page',
+                                onPressed: _toggleBookmark,
+                              ),
+                            Builder(
+                              builder: (BuildContext b) => AppIconButton(
+                                icon: AppIcons.moreHoriz,
+                                semanticLabel: 'More options',
+                                onPressed: () => _overflow(b),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ),
               ),
               // Bottom chrome.
               Positioned(
                 left: 0,
                 right: 0,
                 bottom: 0,
-                child: _searching
-                    ? _results(c)
-                    : ChromeSlide(
-                        visible: _chrome && !(tts?.active ?? false),
-                        fromTop: false,
-                        child: ListenableBuilder(
-                          listenable: controller,
-                          builder: (BuildContext context, Widget? _) {
-                            final Annotation? bookmark = _bookmarkHere;
-                            final int chapter = reading.chapterAt(controller.globalIndex);
-                            return ReaderBottomBar(
+                child: ChromeSwitch(
+                  showAlternate: _searching,
+                  fromTop: false,
+                  alternate: const SizedBox.shrink(),
+                  primary: ChromeSlide(
+                    visible: _chrome && !(tts?.active ?? false),
+                    fromTop: false,
+                    child: ListenableBuilder(
+                      listenable: controller,
+                      builder: (BuildContext context, Widget? _) {
+                        final Annotation? bookmark = _bookmarkHere;
+                        final int chapter = reading.chapterAt(controller.globalIndex);
+                        return ReaderBottomBar(
+                          // The label line and the icon row are 48 dp targets with their own air: little padding
+                          // above and none below (the bar still clears the system navigation).
+                          padding: const EdgeInsets.fromLTRB(Space.lg, Space.xs, Space.lg, 0),
+                          children: <Widget>[
+                            BarLabels(
+                              onTap: _goTo,
+                              page: _sourcePages == null
+                                  ? null
+                                  : _screenPage(controller.position, controller.lastVisible),
+                              pages: _sourcePages,
+                              noun: _pageNoun,
+                              percent: (_progressOf(controller.position) * 100).round(),
+                              unit: reading.unitLabel,
+                              chapter: chapter + 1,
+                              chapters: reading.chapters.length,
+                            ),
+                            PageScrubber(
+                              value: _progressOf(controller.position),
+                              tick: _progressOf(controller.position),
+                              label: (double v) {
+                                // At rest the bubble names the screen's page, as the bar does; a drag names the
+                                // page it would land on.
+                                final bool here = v == _progressOf(controller.position);
+                                final (int ss, int sb, int so) = here ? controller.position : _atFraction(v);
+                                final int at = reading.chapterAt(_global((ss, sb, so)));
+                                final String t = reading.chapters[at].title;
+                                final String title = t.isEmpty ? '${reading.unitLabel} ${at + 1}' : t;
+                                final String? page = here
+                                    ? _labelOn(controller.position, controller.lastVisible)
+                                    : _labelAt(ss, sb, so);
+                                return page == null ? title : '$page · $title';
+                              },
+                              onChanged: (double v) => _jumpWithBack(_atFraction(v)),
+                            ),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceAround,
                               children: <Widget>[
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: <Widget>[
-                                    Text(
-                                      '${reading.unitLabel} ${chapter + 1} of ${reading.chapters.length}',
-                                      style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
-                                    ),
-                                    Text(
-                                      '${(controller.progress * 100).round()}%',
-                                      style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
-                                    ),
-                                  ],
+                                AppIconButton(icon: AppIcons.toc, semanticLabel: 'Contents', onPressed: _contents),
+                                AppIconButton(
+                                  icon: AppIcons.textFields,
+                                  semanticLabel: 'Reading settings',
+                                  onPressed: () => showReadingSettings(context),
                                 ),
-                                PageScrubber(
-                                  value: controller.progress,
-                                  tick: controller.progress,
-                                  label: (double v) {
-                                    final (int ss, int sb, int so) = reading.positionAt(v);
-                                    final int at = reading.chapterAt(_global((ss, sb, so)));
-                                    final String t = reading.chapters[at].title;
-                                    return t.isEmpty ? '${reading.unitLabel} ${at + 1}' : t;
-                                  },
-                                  onChanged: (double v) => _jumpWithBack(reading.positionAt(v)),
-                                ),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                                  children: <Widget>[
-                                    AppIconButton(
-                                      icon: AppIcons.toc,
-                                      filled: false,
-                                      semanticLabel: 'Contents',
-                                      onPressed: _contents,
-                                    ),
-                                    AppIconButton(
-                                      icon: AppIcons.textFields,
-                                      filled: false,
-                                      semanticLabel: 'Reading settings',
-                                      onPressed: () => showReadingSettings(context),
-                                    ),
-                                    if (format.tts)
-                                      AppIconButton(
-                                        icon: AppIcons.headphones,
-                                        filled: false,
-                                        semanticLabel: 'Read aloud',
-                                        onPressed: _confirmReadAloud,
-                                      ),
-                                    if (format.annotations && widget.onPageMode != null)
-                                      AppIconButton(
-                                        icon: bookmark != null ? AppIcons.bookmark : AppIcons.bookmarkAdd,
-                                        fill: bookmark != null,
-                                        tint: bookmark != null ? c.primary : null,
-                                        filled: false,
-                                        semanticLabel: bookmark != null ? 'Remove bookmark' : 'Bookmark this page',
-                                        onPressed: _toggleBookmark,
-                                      ),
-                                  ],
-                                ),
+                                if (format.tts)
+                                  AppIconButton(
+                                    icon: AppIcons.headphones,
+                                    semanticLabel: 'Read aloud',
+                                    onPressed: _confirmReadAloud,
+                                  ),
+                                if (format.annotations && widget.onPageMode != null)
+                                  AppIconButton(
+                                    icon: bookmark != null ? AppIcons.bookmark : AppIcons.bookmarkAdd,
+                                    fill: bookmark != null,
+                                    active: bookmark != null,
+                                    semanticLabel: bookmark != null ? 'Remove bookmark' : 'Bookmark this page',
+                                    onPressed: _toggleBookmark,
+                                  ),
                               ],
-                            );
-                          },
-                        ),
-                      ),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ),
               ),
               // Read aloud.
               if (tts != null)
@@ -1221,13 +1435,20 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
                 bottom: MediaQuery.paddingOf(context).bottom + (_chrome ? 168 : 72),
                 child: Center(
                   child: _sizeChip != null
-                      ? TimedChip(key: ValueKey<int>(_sizeChip!), text: '${_sizeChip}px', duration: Motion.chipSize)
+                      ? TimedChip(
+                          key: ValueKey<int>(_sizeChip!),
+                          text: '${_sizeChip}px',
+                          duration: Motion.chipSize,
+                          onDone: () => setState(() => _sizeChip = null),
+                        )
                       : _backChip != null
                       ? TimedChip(
-                          key: ValueKey<String>(_backChip!),
+                          key: ValueKey<int>(_backSeq),
                           text: _backChip!,
-                          icon: AppIcons.back,
+                          icon: _backAhead ? AppIcons.arrowForward : AppIcons.back,
+                          iconAfter: _backAhead,
                           duration: Motion.chipLinkBack,
+                          onDone: () => setState(() => _backChip = null),
                           onTap: () {
                             final (int, int, int)? to = _backTo;
                             setState(() => _backChip = null);
@@ -1281,157 +1502,65 @@ class ReaderScaffoldState extends ConsumerState<ReaderScaffold> with WidgetsBind
     );
   }
 
-  Widget _searchBar(UnfurlColors c) => Container(
-    decoration: BoxDecoration(
-      color: c.surface,
-      border: Border(bottom: BorderSide(color: c.outline)),
-    ),
-    padding: EdgeInsets.fromLTRB(Space.md, MediaQuery.paddingOf(context).top + Space.xs, Space.sm, 10),
-    child: Row(
-      spacing: Space.xs,
-      children: <Widget>[
-        Expanded(
-          child: SearchField(
-            hint: 'Search in book',
-            autofocus: true,
-            height: 48,
-            onChanged: _searchTyped,
-            trailing: _query.isEmpty
-                ? null
-                : Text(
-                    _hits.isEmpty ? 'No results' : '${_hit + 1} of ${_hits.length}',
-                    style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
-                  ),
-          ),
-        ),
-        AppIconButton(
-          icon: AppIcons.arrowUp,
-          filled: false,
-          semanticLabel: 'Previous result',
-          onPressed: _hits.isEmpty ? null : () => _step(-1),
-        ),
-        AppIconButton(
-          icon: AppIcons.arrowDown,
-          filled: false,
-          semanticLabel: 'Next result',
-          onPressed: _hits.isEmpty ? null : () => _step(1),
-        ),
-        AppIconButton(icon: AppIcons.close, filled: false, semanticLabel: 'Close search', onPressed: _closeSearch),
-      ],
-    ),
-  );
+  /// "91 of 500+ results": the sheet's line, also the one that rides on the keyboard.
+  String get _summary => _hits.isEmpty
+      ? 'No results'
+      : _hits.length == 1
+      ? '1 result'
+      : '${_hit + 1} of $_hitCount results';
 
-  Widget _results(UnfurlColors c) {
-    if (_hits.isEmpty) return const SizedBox.shrink();
-    final int sections = _hits.map((int h) => reading.positionOfIndex(h).$1).toSet().length;
+  Widget _hitRow(BuildContext context, int i, bool current) {
+    final UnfurlColors c = context.colors;
     final String t = reading.plainText;
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
-        border: Border(top: BorderSide(color: c.outline)),
-      ),
-      padding: EdgeInsets.only(top: 10, bottom: MediaQuery.paddingOf(context).bottom + Space.md),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Pressable(
-            kind: PressKind.row,
-            onTap: () => setState(() => _resultsOpen = !_resultsOpen),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(Space.screen, 0, Space.screen, Space.sm),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: SectionHeader(
-                      label:
-                          '${_hits.length} ${_hits.length == 1 ? 'result' : 'results'} · $sections ${reading.unitLabel}${sections == 1 ? '' : 's'}',
-                    ),
-                  ),
-                  ChevronTurn(
-                    expanded: _resultsOpen,
-                    openDegrees: 180,
-                    size: 18,
-                    child: AppIcon(AppIcons.expandLess, size: 18, color: c.onSurfaceVariant),
-                  ),
-                ],
+    final int h = _hits[i];
+    final int a = math.max(0, h - 28), b = math.min(t.length, h + _query.length + 40);
+    return ColoredBox(
+      color: c.primaryContainer.withValues(alpha: current ? 1 : 0),
+      child: PressableRow(
+        onTap: () {
+          setState(() => _hit = i);
+          _refreshMarks();
+          _jumping = true;
+          controller.goToIndex(h);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Space.screen, vertical: 10),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: Space.md,
+            children: <Widget>[
+              SizedBox(
+                width: 64,
+                child: Text(
+                  _labelFor(h).split(' · ').first,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: UnfurlType.monoLabel.copyWith(color: current ? c.onPrimaryContainer : c.onSurfaceVariant),
+                ),
               ),
-            ),
-          ),
-          ExpandCollapse(
-            expanded: _resultsOpen,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 220),
-              child: ListView.builder(
-                shrinkWrap: true,
-                padding: EdgeInsets.zero,
-                itemCount: _hits.length,
-                itemBuilder: (BuildContext context, int i) {
-                  final int h = _hits[i];
-                  final int a = math.max(0, h - 28), b = math.min(t.length, h + _query.length + 40);
-                  return Material(
-                    color: i == _hit ? c.primaryContainer : c.primaryContainer.withValues(alpha: 0),
-                    child: Pressable(
-                      kind: PressKind.row,
-                      onTap: () {
-                        setState(() => _hit = i);
-                        _refreshMarks();
-                        _jumping = true;
-                        controller.goToIndex(h);
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: Space.screen, vertical: 10),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          spacing: Space.md,
-                          children: <Widget>[
-                            SizedBox(
-                              width: 64,
-                              child: Text(
-                                _labelFor(h).split(' · ').first,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: UnfurlType.monoLabel.copyWith(
-                                  color: i == _hit ? c.onPrimaryContainer : c.onSurfaceVariant,
-                                ),
-                              ),
-                            ),
-                            Expanded(
-                              child: Text.rich(
-                                TextSpan(
-                                  children: <TextSpan>[
-                                    TextSpan(text: '…${t.substring(a, h).replaceAll('\n', ' ')}'),
-                                    TextSpan(
-                                      text: t.substring(h, math.min(t.length, h + _query.length)),
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                        fontVariations: <FontVariation>[FontVariation('wght', 700)],
-                                      ),
-                                    ),
-                                    TextSpan(
-                                      text:
-                                          '${t.substring(math.min(t.length, h + _query.length), b).replaceAll('\n', ' ')}…',
-                                    ),
-                                  ],
-                                ),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: UnfurlType.note.copyWith(
-                                  height: 1.4,
-                                  color: i == _hit ? c.onPrimaryContainer : c.onSurface,
-                                ),
-                              ),
-                            ),
-                          ],
+              Expanded(
+                child: Text.rich(
+                  TextSpan(
+                    children: <TextSpan>[
+                      TextSpan(text: '…${t.substring(a, h).replaceAll('\n', ' ')}'),
+                      TextSpan(
+                        text: t.substring(h, math.min(t.length, h + _query.length)),
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontVariations: <FontVariation>[FontVariation('wght', 700)],
                         ),
                       ),
-                    ),
-                  );
-                },
+                      TextSpan(text: '${t.substring(math.min(t.length, h + _query.length), b).replaceAll('\n', ' ')}…'),
+                    ],
+                  ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: UnfurlType.note.copyWith(height: 1.4, color: current ? c.onPrimaryContainer : c.onSurface),
+                ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

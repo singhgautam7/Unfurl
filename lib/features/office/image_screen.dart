@@ -11,12 +11,15 @@ import '../../core/files.dart';
 import '../../core/motion/motion.dart';
 import '../../core/platform/platform.dart';
 import '../../core/providers.dart';
+import '../../core/theme/reading_theme.dart';
 import '../../design_system/app_icon.dart';
 import '../../design_system/app_menu.dart';
 import '../../design_system/buttons.dart';
+import '../../formats/comics/comic_archive.dart';
 import '../../formats/format_registry.dart';
 import '../reader/chrome.dart';
 import '../reader/sheets.dart';
+import '../settings/settings_controller.dart';
 import '../viewer/document_screen.dart';
 
 /// Images (V4): on true black, pinch and pan, rotate, and swipe through the
@@ -61,14 +64,12 @@ class _ImageScreenState extends ConsumerState<ImageScreen> {
               ..limit(1))
             .getSingleOrNull();
     if (me == null) return;
-    final List<Entry> all =
-        await (db.select(db.entries)
-              ..where(
-                (e) =>
-                    e.folderId.equals(me.folderId) & e.parent.equals(me.parent) & e.ext.isIn(Formats.image.extensions),
-              )
-              ..orderBy(<OrderClauseGenerator<$EntriesTable>>[(e) => OrderingTerm.asc(e.name)]))
+    final List<Entry> rows =
+        await (db.select(db.entries)..where(
+              (e) => e.folderId.equals(me.folderId) & e.parent.equals(me.parent) & e.ext.isIn(Formats.image.extensions),
+            ))
             .get();
+    final List<Entry> all = rows..sort((Entry a, Entry b) => naturalCompare(a.name, b.name));
     if (!mounted || all.length < 2) return;
     final int at = all.indexWhere((Entry e) => e.uri == widget.doc.ref.uri);
     setState(() {
@@ -80,13 +81,22 @@ class _ImageScreenState extends ConsumerState<ImageScreen> {
     _pages.jumpToPage(_index);
   }
 
+  Future<void> _goToSheet() async {
+    final int? to = await showGoToSheet(context, current: _index + 1, pages: _images.length, noun: 'image');
+    if (to != null && mounted) _pages.jumpToPage(to - 1);
+  }
+
   @override
   Widget build(BuildContext context) {
     final DocRef current = _images[_index];
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: Scaffold(
-        backgroundColor: const Color(0xFF000000),
+        // The darkest reading surface: a picture is judged on black in every theme.
+        backgroundColor: ReadingTheme.of(
+          ref.watch(settingsProvider.select((AppSettings s) => s.family)),
+          ReadingThemeId.amoled,
+        ).paper,
         body: Stack(
           children: <Widget>[
             Positioned.fill(
@@ -124,14 +134,12 @@ class _ImageScreenState extends ConsumerState<ImageScreen> {
                   actions: <Widget>[
                     AppIconButton(
                       icon: AppIcons.rotateRight,
-                      filled: false,
                       semanticLabel: 'Rotate',
                       onPressed: () => setState(() => _quarterTurns = (_quarterTurns + 1) % 4),
                     ),
                     Builder(
                       builder: (BuildContext b) => AppIconButton(
                         icon: AppIcons.moreVert,
-                        filled: false,
                         semanticLabel: 'More options',
                         onPressed: () async {
                           final String? choice = await showAppMenu<String>(
@@ -160,10 +168,12 @@ class _ImageScreenState extends ConsumerState<ImageScreen> {
                                 author: null,
                                 facts: <(String, String)>[
                                   ('Name', current.name),
+                                  ('Location', ''),
                                   ('Size', Files.size(current.size)),
                                   ('Modified', Files.when(current.modified)),
                                 ],
                                 highlights: 0,
+                                ref: current,
                                 onExport: null,
                               );
                             case 'other':
@@ -176,8 +186,30 @@ class _ImageScreenState extends ConsumerState<ImageScreen> {
                 ),
               ),
             ),
+            // A folder of images pages: where you are lives in the footer, as in every viewer.
+            if (_images.length > 1)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: ChromeSlide(
+                  visible: _chrome,
+                  fromTop: false,
+                  child: ReaderBottomBar(
+                    children: <Widget>[
+                      BarLabels(
+                        onTap: () => unawaited(_goToSheet()),
+                        page: _index + 1,
+                        pages: _images.length,
+                        noun: 'Image',
+                        percent: ((_index + 1) / _images.length * 100).round(),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             Positioned(
-              bottom: MediaQuery.paddingOf(context).bottom + 28,
+              bottom: MediaQuery.paddingOf(context).bottom + (_images.length > 1 && _chrome ? 88 : 28),
               left: 0,
               right: 0,
               child: Center(
@@ -216,9 +248,13 @@ class _ZoomImageState extends State<_ZoomImage> {
     super.initState();
     _tx.addListener(() => widget.onZoom(_tx.value.getMaxScaleOnAxis()));
     unawaited(
-      Files.readAll(widget.ref.uri).then((Uint8List? b) {
-        if (mounted) setState(() => b == null ? _failed = true : _bytes = b);
-      }),
+      Files.readAll(widget.ref.uri)
+          .then((Uint8List? b) {
+            if (mounted) setState(() => b == null ? _failed = true : _bytes = b);
+          })
+          .catchError((Object _) {
+            if (mounted) setState(() => _failed = true);
+          }),
     );
   }
 

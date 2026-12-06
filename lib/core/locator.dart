@@ -111,8 +111,14 @@ class Locator {
   });
 
   /// Resolves to (section, block, offset) in [doc]: the hint when it still
-  /// holds the quote, else the best quote match, else the page hint through
-  /// the source map, else the progress.
+  /// holds the quote; else, with a page hint (a PDF in Reader mode), the quote
+  /// only within two pages of that page, else the page through the source map;
+  /// else the quote match nearest the stored progress, else the progress.
+  ///
+  /// A new Reader-mode analysis renumbers blocks, so hints go stale; the PDF
+  /// page does not. A quote found anywhere in the book is not trusted for a
+  /// PDF: a short line (a title, a running head) also appears pages away, and
+  /// taking that copy moved a saved place from p. 269 to p. 2.
   (int, int, int) resolveIn(ReadingDocument doc) {
     final int? s = section, b = block, o = offset;
     if (s != null && b != null && o != null && s < doc.sections.length && b < doc.sections[s].blocks.length) {
@@ -121,15 +127,27 @@ class Locator {
         return (s, b, o.clamp(0, text.length));
       }
     }
-    final int? found = quoteSearch(doc.plainText);
-    if (found != null) return doc.positionOfIndex(found);
     final int? p = page;
-    if (p != null) {
-      final (int, int, int)? mapped = fromPage(doc, p, pageStart ?? 0);
-      if (mapped != null) return mapped;
+    final (int, int, int)? mapped = p == null ? null : fromPage(doc, p, pageStart ?? 0);
+    if (mapped != null) {
+      // A place made in Page view (page and character, no reader hints) is a
+      // PDF page's own text: lines, hyphens and spacing differ from the reflow,
+      // so its quote is a poor key and the source map is the exact one.
+      if (s == null) return mapped;
+      final int? found = quoteSearch(doc.plainText, near: _indexOf(doc, mapped));
+      if (found != null) {
+        final (int, int, int) at = doc.positionOfIndex(found);
+        final SourceRef? src = doc.sections[at.$1].blocks[at.$2].source;
+        if (src != null && (src.locate(at.$3).$1 - p!).abs() <= 2) return at;
+      }
+      return mapped;
     }
+    final int? found = quoteSearch(doc.plainText, near: (progress.clamp(0, 1) * doc.plainText.length).round());
+    if (found != null) return doc.positionOfIndex(found);
     return doc.positionAt(progress);
   }
+
+  static int _indexOf(ReadingDocument doc, (int, int, int) at) => doc.sections[at.$1].blocks[at.$2].start + at.$3;
 
   /// Resolves to (page, index) given each page's text (1-based pages).
   (int, int) resolveInPages(List<String> pageTexts) {
@@ -154,7 +172,9 @@ class Locator {
   /// Index of the quote in [text], preferring the occurrence whose
   /// surroundings match the stored prefix and suffix best. Whitespace is
   /// compared loosely, since extraction may rejoin lines differently.
-  int? quoteSearch(String text) {
+  /// Among equally good matches the one nearest [near] (a character index)
+  /// wins, else the first.
+  int? quoteSearch(String text, {int? near}) {
     if (exact.trim().isEmpty) return null;
     final String needle = exact.trim();
     int? best;
@@ -169,17 +189,19 @@ class Locator {
             text.substring(at + needle.length, (at + needle.length + suffix.length).clamp(0, text.length)),
             suffix,
           );
-      if (score > bestScore) {
+      if (score > bestScore || (score == bestScore && near != null && (at - near).abs() < (best! - near).abs())) {
         bestScore = score;
         best = at;
       }
       from = at + 1;
     }
     if (best == null && needle.length > 12) {
-      // The text changed around the quote: try its middle third.
+      // The text changed around the quote: try its middle third, if that is
+      // found in one place only (eight common characters are found everywhere,
+      // and the first of them is page one).
       final String core = needle.substring(needle.length ~/ 3, needle.length * 2 ~/ 3);
       final int at = text.indexOf(core);
-      if (at >= 0) return (at - needle.length ~/ 3).clamp(0, text.length);
+      if (at >= 0 && at == text.lastIndexOf(core)) return (at - needle.length ~/ 3).clamp(0, text.length);
     }
     return best;
   }
@@ -209,7 +231,8 @@ class Locator {
         if (src == null || src.page > page || src.lastPage < page) continue;
         final int? first = src.firstOn(page);
         if (first == null) continue;
-        if (first <= pageIndex && first >= bestStart) {
+        // Ties go to the earlier block (a heading before a picture anchored at the same place).
+        if (first <= pageIndex && first > bestStart) {
           best = (s, b);
           bestStart = first;
         } else if (first > pageIndex) {

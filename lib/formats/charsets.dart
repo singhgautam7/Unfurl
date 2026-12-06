@@ -11,11 +11,35 @@ abstract final class Charsets {
     if (l.contains('1252') || l == 'latin1' || l == 'iso-8859-1' || l == 'us-ascii' || l == 'ascii') {
       return _table(bytes, _cp1252);
     }
+    return _utf8OrLegacy(_stripBom(bytes));
+  }
+
+  /// Text and Markdown files: a BOM (UTF-8, UTF-16 LE or BE), then strict UTF-8, then UTF-8 with the
+  /// odd bad byte replaced when nearly every multi-byte sequence is valid, else Windows-1252.
+  static String decodeText(Uint8List b) {
+    if (b.length >= 2 && b[0] == 0xFF && b[1] == 0xFE) return _utf16(b, 2, Endian.little);
+    if (b.length >= 2 && b[0] == 0xFE && b[1] == 0xFF) return _utf16(b, 2, Endian.big);
+    return _utf8OrLegacy(_stripBom(b));
+  }
+
+  static String _utf8OrLegacy(Uint8List u) {
     try {
-      return utf8.decode(_stripBom(bytes));
+      return utf8.decode(u);
     } on FormatException {
-      return _table(bytes, _cp1252);
+      final String loose = utf8.decode(u, allowMalformed: true);
+      int bad = 0, good = 0;
+      for (final int c in loose.runes) {
+        if (c == 0xFFFD) bad++;
+        if (c > 0x7F && c != 0xFFFD) good++;
+      }
+      // Each valid multi-byte sequence leaves one non-ASCII rune; each bad byte one U+FFFD.
+      return good > 0 && good / (good + bad) > 0.995 ? loose : _table(u, _cp1252);
     }
+  }
+
+  static String _utf16(Uint8List b, int from, Endian e) {
+    final ByteData d = ByteData.sublistView(b);
+    return String.fromCharCodes(<int>[for (int i = from; i + 1 < b.length; i += 2) d.getUint16(i, e)]);
   }
 
   static Uint8List _stripBom(Uint8List b) =>

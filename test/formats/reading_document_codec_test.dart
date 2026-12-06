@@ -15,6 +15,17 @@ ReadingDocument _full() {
         <String>['a', 'b'],
         <String>['c', ''],
       ],
+      cells: const <List<List<Inline>>>[
+        <List<Inline>>[
+          <Inline>[Inline('a', bold: true)],
+          <Inline>[Inline('b', href: 'u')],
+        ],
+        <List<Inline>>[
+          <Inline>[Inline('c', mono: true)],
+          <Inline>[],
+        ],
+      ],
+      aligns: const <int>[0, 2],
     ),
     Block(
       kind: BlockKind.paragraph,
@@ -110,6 +121,13 @@ void _expectSame(ReadingDocument a, ReadingDocument b) {
       expect(y.checked, x.checked, reason: at);
       expect(y.image, x.image, reason: at);
       expect(y.rows, x.rows, reason: at);
+      expect(y.aligns, x.aligns, reason: at);
+      expect(y.cells?.length, x.cells?.length, reason: at);
+      if (x.cells != null) {
+        expect(y.cells![0][0].single.bold, isTrue, reason: at);
+        expect(y.cells![0][1].single.href, 'u', reason: at);
+        expect(y.cells![1][1], isEmpty, reason: at);
+      }
       expect(y.anchor, x.anchor, reason: at);
       expect(y.runs.length, x.runs.length, reason: at);
       for (int r = 0; r < x.runs.length; r++) {

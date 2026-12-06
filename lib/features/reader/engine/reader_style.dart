@@ -60,6 +60,16 @@ class ReaderStyle {
     fontFeatures: const <FontFeature>[FontFeature.enable('kern')],
   );
 
+  /// A chapter-opening heading may take this share of the page height (with the
+  /// space under it): a title that long would leave a page of mostly heading.
+  static const double openerMaxShare = 0.4;
+
+  /// Smallest size, in body sizes, it shrinks to before it wraps instead.
+  static const double openerFloor = 1.25;
+
+  /// Each shrink step.
+  static const double openerStep = 0.9;
+
   /// The heading for a block: chapter labels (all caps, level 1 from a
   /// PDF) in the 13/600 tracked label; h1 28, h2 19, h3 and below the body
   /// size, all in the house sans; level 6 is the mono eyebrow.
@@ -116,15 +126,29 @@ class ReaderStyle {
     _ => body,
   };
 
-  TextAlign alignFor(Block b) => switch (b.kind) {
+  /// Reading direction of a block: its first strong character decides (code stays left to right).
+  TextDirection directionFor(Block b) => b.kind == BlockKind.code ? TextDirection.ltr : directionOf(b.text);
+
+  TextAlign alignFor(Block b) => b.contents ? TextAlign.start : _alignFor(b);
+
+  TextAlign _alignFor(Block b) => switch (b.kind) {
     BlockKind.heading || BlockKind.code || BlockKind.table || BlockKind.listItem => TextAlign.start,
     BlockKind.caption => TextAlign.center,
     _ => justify && !mono ? TextAlign.justify : TextAlign.start,
   };
 
-  /// Space above a block, given the one before it.
-  double spaceBefore(Block b, Block? prev) {
+  /// Space above a block, given the one before it. [opens]: [prev] is the
+  /// heading that opens a chapter, so the text under it starts two lines lower.
+  double spaceBefore(Block b, Block? prev, {bool opens = false}) {
     if (prev == null) return 0;
+    // Paged layout starts a new page at a break (no space is used there); scroll layout leaves a gap.
+    final double base = _spaceBefore(b, prev, opens: opens);
+    return b.breakBefore ? base + 3 * size * lineHeight : base;
+  }
+
+  double _spaceBefore(Block b, Block prev, {bool opens = false}) {
+    if (b.contents && prev.contents) return size * 0.35;
+    if (opens && b.kind != BlockKind.heading) return _spaceBefore(b, prev) + 2 * size * lineHeight;
     switch (b.kind) {
       case BlockKind.heading:
         return b.level >= 6 ? size * 0.9 : size * (b.level == 1 ? 1.4 : 1.1);
@@ -142,7 +166,9 @@ class ReaderStyle {
 
   /// First-line indent for book paragraphs after a paragraph.
   double indentFor(Block b, Block? prev) =>
-      bookParagraphs && b.kind == BlockKind.paragraph && prev?.kind == BlockKind.paragraph ? size * 1.4 : 0;
+      bookParagraphs && !b.contents && b.kind == BlockKind.paragraph && prev?.kind == BlockKind.paragraph
+      ? size * 1.4
+      : 0;
 
   /// Left inset for quotes and list items.
   double insetFor(Block b) => switch (b.kind) {
@@ -270,3 +296,22 @@ abstract final class Hyphenator {
     return (out.toString(), map);
   }
 }
+
+/// The direction of [text] from its first strong character: Hebrew, Arabic, Syriac, Thaana, NKo and
+/// the other right-to-left scripts read right to left, any other letter left to right; digits,
+/// spaces and punctuation are neutral and skipped. No letter at all is left to right.
+TextDirection directionOf(String text) {
+  for (final int r in text.runes) {
+    if ((r >= 0x0590 && r <= 0x08FF) ||
+        (r >= 0xFB1D && r <= 0xFDFF) ||
+        (r >= 0xFE70 && r <= 0xFEFF) ||
+        (r >= 0x10800 && r <= 0x10FFF) ||
+        (r >= 0x1E800 && r <= 0x1EFFF)) {
+      return TextDirection.rtl;
+    }
+    if (_letter.hasMatch(String.fromCharCode(r))) return TextDirection.ltr;
+  }
+  return TextDirection.ltr;
+}
+
+final RegExp _letter = RegExp(r'\p{L}', unicode: true);

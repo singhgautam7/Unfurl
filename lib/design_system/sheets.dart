@@ -7,6 +7,7 @@ import '../core/theme/tokens.dart';
 import '../core/theme/typography.dart';
 import 'app_icon.dart';
 import 'buttons.dart';
+import 'search_field.dart';
 
 /// The one sheet shell (boards 2 and 3): `surfaceContainer`, 28dp top
 /// radius, a 1px `outline` top edge, the 36x4 handle, then an optional icon
@@ -241,6 +242,8 @@ Future<T?> pushHeldSheet<T>({
   Color? barrierColor,
   bool isScrollControlled = true,
 }) {
+  // A field left focused under the sheet would take the keyboard back when it closes.
+  dismissKeyboard();
   final NavigatorState nav = Navigator.of(context, rootNavigator: true);
   return nav.push(
     HeldSheetRoute<T>(

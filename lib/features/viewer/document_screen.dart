@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -14,6 +15,7 @@ import '../../core/open.dart';
 import '../../core/platform/platform.dart';
 import '../../core/providers.dart';
 import '../../core/motion/motion.dart';
+import '../../core/motion/rolling_number.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/palette.dart';
 import '../../core/theme/tokens.dart';
@@ -31,6 +33,7 @@ import '../office/office_screens.dart';
 import '../office/sheet_screen.dart';
 import '../pdf/pdf_screen.dart';
 import '../reader/reader_screen.dart';
+import '../reader/reading_prefs.dart';
 import '../settings/settings_controller.dart';
 import 'access_view.dart';
 
@@ -74,9 +77,10 @@ class DocumentScreen extends ConsumerStatefulWidget {
   ConsumerState<DocumentScreen> createState() => _DocumentScreenState();
 }
 
-class _DocumentScreenState extends ConsumerState<DocumentScreen> {
+class _DocumentScreenState extends ConsumerState<DocumentScreen> with WidgetsBindingObserver {
   OpenedDoc? _doc;
   bool _unsupported = false;
+  bool _failed = false;
   FormatProblem? _problem;
   AccessProblem? _access;
 
@@ -84,13 +88,32 @@ class _DocumentScreenState extends ConsumerState<DocumentScreen> {
   void initState() {
     super.initState();
     _library = ref.read(libraryProvider);
+    WidgetsBinding.instance.addObserver(this);
+    // One place for every format: the lock follows the pref while a document is open.
+    ref.listenManual<bool>(
+      readingPrefsProvider.select((ReadingPrefs p) => p.lockRotation),
+      (bool? _, bool on) => unawaited(Platform.lockRotation(on)),
+      fireImmediately: true,
+    );
     unawaited(_open(widget.request.ref));
+  }
+
+  /// Released in the background, so the launcher and other apps rotate freely.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(Platform.lockRotation(ref.read(readingPrefsProvider).lockRotation));
+    } else if (state == AppLifecycleState.paused) {
+      unawaited(Platform.lockRotation(false));
+    }
   }
 
   late final Library _library;
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(Platform.lockRotation(false));
     // The viewer has saved its place by now; Home and Library catch up once.
     if (_doc != null) _library.documentsChanged();
     super.dispose();
@@ -99,6 +122,15 @@ class _DocumentScreenState extends ConsumerState<DocumentScreen> {
   /// Opens [asked]; [relinkFrom] is the URI it was known by before, whose
   /// Recents row moves with it.
   Future<void> _open(DocRef asked, {String? relinkFrom}) async {
+    try {
+      await _openChecked(asked, relinkFrom: relinkFrom);
+    } catch (_) {
+      // A database or isolate error must not leave the opening card up for good.
+      if (mounted) setState(() => _failed = true);
+    }
+  }
+
+  Future<void> _openChecked(DocRef asked, {String? relinkFrom}) async {
     final FormatModule? byName = Formats.ofRef(asked);
     if (byName == null) return setState(() => _unsupported = true);
     FormatModule format = byName;
@@ -115,6 +147,11 @@ class _DocumentScreenState extends ConsumerState<DocumentScreen> {
     final String? fp = await Files.fingerprint(opened.uri);
     if (!mounted) return;
     if (fp == null) {
+      // Readable but 0 bytes: no fingerprint, and nothing to show.
+      if (await Files.withFd<int>(opened.uri, (Fd fd) async => fd.length) == 0) {
+        if (mounted) setState(() => _problem = const FormatProblem(ProblemKind.damaged, 'empty file, 0 bytes'));
+        return;
+      }
       final (_, AccessProblem? problem) = await _library.locate(asked);
       if (!mounted) return;
       return setState(() => _access = problem ?? AccessProblem(state: FileAccess.unknown, ref: asked));
@@ -125,12 +162,14 @@ class _DocumentScreenState extends ConsumerState<DocumentScreen> {
           await Files.withFd<Uint8List>(opened.uri, (Fd fd) async => fd.read(0, 512)) ?? Uint8List(0);
       format = Formats.sniff(head, byName) ?? byName;
     } on FormatProblem catch (p) {
+      if (!mounted) return;
       return setState(() => _problem = p);
     }
     if (!mounted) return;
     final Library library = _library;
     final SettingsController settings = ref.read(settingsProvider.notifier);
     final Document record = await library.touch(fp, opened);
+    if (!mounted) return;
     // Only the same content keeps the old row's place in Recents.
     if (relinkFrom != null && await library.fingerprintAt(relinkFrom) == fp) {
       await library.relink(relinkFrom, opened, fp);
@@ -161,7 +200,14 @@ class _DocumentScreenState extends ConsumerState<DocumentScreen> {
     duration: Motion.of(context, Motion.fast),
     switchInCurve: Motion.decelerate,
     child: KeyedSubtree(
-      key: ValueKey<Object>(_problem ?? (_unsupported ? 'unsupported' : _access ?? _doc?.fingerprint ?? 'opening')),
+      key: ValueKey<Object>(
+        _problem ??
+            (_failed
+                ? 'failed'
+                : _unsupported
+                ? 'unsupported'
+                : _access ?? _doc?.fingerprint ?? 'opening'),
+      ),
       child: _body(),
     ),
   );
@@ -169,6 +215,7 @@ class _DocumentScreenState extends ConsumerState<DocumentScreen> {
   Widget _body() {
     final OpenedDoc? doc = _doc;
     if (_problem != null) return problemState(context, widget.request.ref, _problem!);
+    if (_failed) return corruptState(context, widget.request.ref);
     if (_unsupported) return _unsupportedState(context, widget.request.ref);
     final AccessProblem? access = _access;
     if (access != null) {
@@ -204,8 +251,9 @@ class _DocumentScreenState extends ConsumerState<DocumentScreen> {
 /// Board 4, V5: shown only once opening has taken 250ms.
 /// A file on its way in: its name, type and size on a quiet card, shown
 /// only if opening takes longer than the loading threshold. Heavy work
-/// (Reader mode for a PDF, parsing a book) passes a [label] and a 0..1
-/// [progress].
+/// (Reader mode for a PDF, parsing a book) passes a [label], a 0..1
+/// [progress], the document's [pages] when known and, if the file can be read
+/// meanwhile, [onKeepReading]. Facts and tips rotate at the bottom.
 class OpeningCard extends StatelessWidget {
   const OpeningCard({
     required this.ref,
@@ -213,6 +261,8 @@ class OpeningCard extends StatelessWidget {
     this.progress,
     this.onClose,
     this.immediate = false,
+    this.pages,
+    this.onKeepReading,
     super.key,
   });
 
@@ -227,10 +277,29 @@ class OpeningCard extends StatelessWidget {
   /// that would otherwise reveal an empty page.
   final bool immediate;
 
+  /// The page count, when known: one of the facts.
+  final int? pages;
+
+  /// Reading the pages meanwhile; offers the button and the background line.
+  final VoidCallback? onKeepReading;
+
+  List<String> _lines() => <String>[
+    if (pages != null && pages! > 0) '${pages!} ${pages == 1 ? 'page' : 'pages'}',
+    if (ref.size > 0) '${Formats.labelOf(ref.name)} file, ${Files.size(ref.size)}',
+    'Reading colours, fonts and spacing are in Settings, under Reader.',
+    'Switch between Page view and Reader mode from the top bar.',
+    'Press and hold a word to highlight it or add a note.',
+    'Unfurl opens PDF, EPUB, Kindle, FB2, HTML and comics, all offline.',
+    'Volume buttons can turn pages. Turn them on in Settings.',
+    'The sleep timer fades read aloud out and stops auto-scroll.',
+  ];
+
   @override
   Widget build(BuildContext context) {
     final UnfurlColors c = context.colors;
     final FormatModule? m = Formats.ofRef(ref);
+    final ValueListenable<double>? progress = this.progress;
+    final TextStyle quiet = UnfurlType.bodySmall.copyWith(color: c.onSurfaceVariant);
     return Scaffold(
       body: Delayed(
         after: immediate ? Duration.zero : Delayed.threshold,
@@ -238,69 +307,180 @@ class OpeningCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              const LoadingHairline(visible: true),
+              if (progress == null) const LoadingHairline(visible: true),
               Padding(
                 padding: const EdgeInsets.fromLTRB(Space.xs, 6, Space.xs, Space.sm),
                 child: AppIconButton(
                   icon: AppIcons.close,
-                  filled: false,
                   semanticLabel: 'Close',
                   onPressed: onClose ?? () => Navigator.of(context).maybePop(),
                 ),
               ),
-              const Spacer(),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: Space.screen),
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(Space.xl),
-                  decoration: BoxDecoration(
-                    color: c.surfaceContainer,
-                    borderRadius: Radii.wordCardR,
-                    border: Border.all(color: c.outline),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: 14,
-                    children: <Widget>[
-                      Container(
-                        width: 56,
-                        height: 56,
+              Expanded(
+                child: Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(horizontal: Space.screen),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 420),
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(Space.lg),
                         decoration: BoxDecoration(
-                          color: c.surfaceContainerHigh,
-                          borderRadius: BorderRadius.circular(Space.lg),
+                          color: c.surfaceContainer,
+                          borderRadius: BorderRadius.circular(Radii.card),
+                          border: Border.all(color: c.outline),
                         ),
-                        child: AppIcon(m?.icon ?? AppIcons.description, size: 28, color: c.icon),
-                      ),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Text(ref.name, style: UnfurlType.title.copyWith(color: c.onSurface)),
-                          Text(
-                            <String>[Formats.labelOf(ref.name), if (ref.size > 0) Files.size(ref.size)].join(' · '),
-                            style: UnfurlType.monoLabel.copyWith(height: 1.6, color: c.onSurfaceVariant),
-                          ),
-                        ],
-                      ),
-                      Text(label, style: UnfurlType.note.copyWith(color: c.onSurfaceVariant)),
-                      if (progress != null)
-                        ValueListenableBuilder<double>(
-                          valueListenable: progress!,
-                          builder: (BuildContext context, double v, Widget? _) => TweenAnimationBuilder<double>(
-                            tween: Tween<double>(end: v),
-                            duration: Motion.of(context, Motion.fast),
-                            curve: Motion.decelerate,
-                            builder: (BuildContext context, double t, Widget? _) => ProgressTrack(value: t, height: 4),
-                          ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: Space.md,
+                          children: <Widget>[
+                            Row(
+                              spacing: Space.md,
+                              children: <Widget>[
+                                Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: c.surfaceContainerHigh,
+                                    borderRadius: BorderRadius.circular(Radii.chip),
+                                  ),
+                                  child: AppIcon(m?.icon ?? AppIcons.description, size: 20, color: c.icon),
+                                ),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: <Widget>[
+                                      Text(
+                                        ref.name,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: UnfurlType.titleMedium.copyWith(color: c.onSurface),
+                                      ),
+                                      Text(
+                                        <String>[
+                                          Formats.labelOf(ref.name),
+                                          if (ref.size > 0) Files.size(ref.size),
+                                        ].join(' · '),
+                                        style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Text(label, style: UnfurlType.note.copyWith(color: c.onSurfaceVariant)),
+                            if (progress != null)
+                              ValueListenableBuilder<double>(
+                                valueListenable: progress,
+                                builder: (BuildContext context, double v, Widget? _) => Row(
+                                  spacing: Space.md,
+                                  children: <Widget>[
+                                    Expanded(
+                                      child: TweenAnimationBuilder<double>(
+                                        tween: Tween<double>(end: v),
+                                        duration: Motion.of(context, Motion.fast),
+                                        curve: Motion.curveOf(context, Motion.decelerate),
+                                        builder: (BuildContext context, double t, Widget? _) =>
+                                            ProgressTrack(value: t, height: 4),
+                                      ),
+                                    ),
+                                    RollingNumber(
+                                      value: (v.clamp(0, 1) * 100).round(),
+                                      format: (int n) => '$n%',
+                                      style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            if (onKeepReading != null) ...<Widget>[
+                              Text(
+                                'Reader mode keeps preparing in the background. We’ll tell you when it’s ready.',
+                                style: quiet,
+                              ),
+                              AppButton(
+                                label: 'Read in Page view meanwhile',
+                                type: AppButtonType.secondary,
+                                height: 40,
+                                onPressed: onKeepReading,
+                              ),
+                            ] else if (progress != null)
+                              Text('Keep this page open while it prepares.', style: quiet),
+                          ],
                         ),
-                    ],
+                      ),
+                    ),
                   ),
                 ),
               ),
-              const Spacer(flex: 2),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(Space.screen, Space.md, Space.screen, Space.xl),
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: _Tips(lines: _lines(), style: quiet),
+                  ),
+                ),
+              ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// One line at a time, every [Motion.tipRotate]. A Timer, not a ticker:
+/// nothing draws between changes.
+class _Tips extends StatefulWidget {
+  const _Tips({required this.lines, required this.style});
+
+  final List<String> lines;
+  final TextStyle style;
+
+  @override
+  State<_Tips> createState() => _TipsState();
+}
+
+class _TipsState extends State<_Tips> {
+  late int _i = math.Random().nextInt(widget.lines.length);
+  late final Timer _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(Motion.tipRotate, (_) {
+      if (mounted) setState(() => _i = (_i + 1) % widget.lines.length);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool off = Motion.isOff(context);
+    final bool still = Motion.reduced(context);
+    return AnimatedSwitcher(
+      duration: off ? Duration.zero : Motion.of(context, Motion.reveal),
+      switchInCurve: Motion.curveOf(context, Motion.decelerate),
+      transitionBuilder: (Widget child, Animation<double> a) => FadeTransition(
+        opacity: a,
+        child: still
+            ? child
+            : SlideTransition(
+                position: Tween<Offset>(begin: const Offset(0, 0.3), end: Offset.zero).animate(a),
+                child: child,
+              ),
+      ),
+      child: Text(
+        widget.lines[_i % widget.lines.length],
+        key: ValueKey<int>(_i),
+        textAlign: TextAlign.center,
+        style: widget.style,
       ),
     );
   }
@@ -348,7 +528,6 @@ class DocStateScaffold extends StatelessWidget {
                   const SizedBox(width: Space.xs),
                   AppIconButton(
                     icon: AppIcons.back,
-                    filled: false,
                     semanticLabel: 'Back',
                     onPressed: () => Navigator.of(context).maybePop(),
                   ),
@@ -422,6 +601,13 @@ Widget problemState(BuildContext context, DocRef ref, FormatProblem p, {VoidCall
       'It looks damaged or incomplete. If it came from a download, try getting it again.',
       '${ref.name} · $ext · ${p.detail}',
     ),
+    ProblemKind.tooLarge => (
+      AppIcons.help,
+      EmptyTone.neutral,
+      'This file is too large to open',
+      'Unfurl reads files of up to the size it can hold in memory. Another app may be able to open this one.',
+      '${ref.name} · $ext · ${Files.size(ref.size)}',
+    ),
     ProblemKind.unsupported => (
       AppIcons.help,
       EmptyTone.neutral,
@@ -448,7 +634,6 @@ Widget problemState(BuildContext context, DocRef ref, FormatProblem p, {VoidCall
             padding: const EdgeInsets.fromLTRB(Space.xs, Space.xs, 0, 0),
             child: AppIconButton(
               icon: AppIcons.close,
-              filled: false,
               semanticLabel: 'Close',
               onPressed: () => Navigator.of(context).maybePop(),
             ),

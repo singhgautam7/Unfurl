@@ -2,6 +2,20 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+/// Lower case that keeps every character one code unit long: U+0130 lowers to
+/// two units, which would shift every later search hit, so a character whose
+/// lower case is a different length stays as it is.
+String foldCase(String s) {
+  final String lower = s.toLowerCase();
+  if (lower.length == s.length) return lower;
+  final StringBuffer b = StringBuffer();
+  for (final int r in s.runes) {
+    final String ch = String.fromCharCode(r), l = ch.toLowerCase();
+    b.write(l.length == ch.length ? l : ch);
+  }
+  return b.toString();
+}
+
 /// The one model every Reader-mode format becomes (EPUB, Markdown, TXT,
 /// DOCX, a PPTX outline, a reflowed PDF). One reader renders it, so
 /// typography, themes, highlights and read aloud are implemented once.
@@ -111,7 +125,7 @@ class ReadingDocument {
 
   /// [plainText] in lower case, made once (in-book search scans it on every
   /// query; lower-casing a book's text each time is the cost it avoids).
-  late final String lowerText = plainText.toLowerCase();
+  late final String lowerText = foldCase(plainText);
 
   /// The block and offset holding global character index [index] of
   /// [plainText].
@@ -434,8 +448,12 @@ class Block {
     this.checked,
     this.image,
     this.rows,
+    this.cells,
+    this.aligns,
     this.source,
     this.anchor,
+    this.breakBefore = false,
+    this.contents = false,
   }) : text = kind == BlockKind.table
            ? rows!.map((List<String> r) => r.join('\t')).join('\n')
            : runs.map((Inline r) => r.text).join();
@@ -457,10 +475,25 @@ class Block {
 
   /// A table's cells.
   final List<List<String>>? rows;
+
+  /// A table's cells as inline runs (bold, code, links), parallel to [rows]; null for plain cells.
+  /// Each cell's runs join to exactly its string in [rows].
+  final List<List<List<Inline>>>? cells;
+
+  /// Column alignments of a table: 0 start, 1 center, 2 end (GFM `:---:`, `---:`); null is all start.
+  final List<int>? aligns;
   final SourceRef? source;
 
   /// An id links can target (an EPUB fragment).
   final String? anchor;
+
+  /// The block starts a new page in paged layout (the way a chapter opening does) and has extra space
+  /// above it in scroll layout. A PDF's sparse pages (epigraph, dedication) use it; a Word page break could.
+  /// Set by the analyser while it builds the document, before the document is used.
+  bool breakBefore;
+
+  /// An entry of a printed contents list: tight, left aligned, no first-line indent.
+  final bool contents;
 
   /// The block's plain text; offsets in a [Locator] count into this.
   final String text;

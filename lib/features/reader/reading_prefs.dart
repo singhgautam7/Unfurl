@@ -62,6 +62,7 @@ class ReadingPrefs {
     this.pageTurn = PageTurn.slide,
     this.brightness,
     this.keepScreenOn = true,
+    this.lockRotation = false,
     this.volumeKeys = false,
     this.volumeInvert = false,
     this.pdfOpensReader = false,
@@ -92,6 +93,7 @@ class ReadingPrefs {
   /// 0..1, or null for the system's.
   final double? brightness;
   final bool keepScreenOn;
+  final bool lockRotation;
   final bool volumeKeys;
 
   /// "Invert direction": volume up goes forward (v3, Settings › Controls).
@@ -129,6 +131,7 @@ class ReadingPrefs {
     double? brightness,
     bool clearBrightness = false,
     bool? keepScreenOn,
+    bool? lockRotation,
     bool? volumeKeys,
     bool? volumeInvert,
     bool? pdfOpensReader,
@@ -149,6 +152,7 @@ class ReadingPrefs {
     pageTurn: pageTurn ?? this.pageTurn,
     brightness: clearBrightness ? null : (brightness ?? this.brightness),
     keepScreenOn: keepScreenOn ?? this.keepScreenOn,
+    lockRotation: lockRotation ?? this.lockRotation,
     volumeKeys: volumeKeys ?? this.volumeKeys,
     volumeInvert: volumeInvert ?? this.volumeInvert,
     pdfOpensReader: pdfOpensReader ?? this.pdfOpensReader,
@@ -174,6 +178,7 @@ class ReadingPrefs {
     pageTurn: _enum(PageTurn.values, p.getString('reading.pageTurn'), PageTurn.slide),
     brightness: p.getDouble('reading.brightness'),
     keepScreenOn: p.getBool('reading.keepScreenOn') ?? true,
+    lockRotation: p.getBool('reading.lockRotation') ?? false,
     volumeKeys: p.getBool('reading.volumeKeys') ?? false,
     volumeInvert: p.getBool('reading.volumeInvert') ?? false,
     pdfOpensReader: p.getBool('pdf.opensReader') ?? false,
@@ -205,6 +210,7 @@ class ReadingPrefs {
       brightness == null ? await p.remove('reading.brightness') : await p.setDouble('reading.brightness', brightness!);
     }
     if (o == null || o.keepScreenOn != keepScreenOn) await p.setBool('reading.keepScreenOn', keepScreenOn);
+    if (o == null || o.lockRotation != lockRotation) await p.setBool('reading.lockRotation', lockRotation);
     if (o == null || o.volumeKeys != volumeKeys) await p.setBool('reading.volumeKeys', volumeKeys);
     if (o == null || o.volumeInvert != volumeInvert) await p.setBool('reading.volumeInvert', volumeInvert);
     if (o == null || o.pdfOpensReader != pdfOpensReader) await p.setBool('pdf.opensReader', pdfOpensReader);
@@ -278,6 +284,7 @@ class ReadingPrefsController extends Notifier<ReadingPrefs> {
       (ReadingPrefs p) => d.copyWith(
         theme: p.theme,
         keepScreenOn: p.keepScreenOn,
+        lockRotation: p.lockRotation,
         volumeKeys: p.volumeKeys,
         volumeInvert: p.volumeInvert,
         pdfOpensReader: p.pdfOpensReader,

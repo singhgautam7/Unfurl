@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart' show kTouchSlop;
+import 'package:flutter/gestures.dart' show kMinFlingVelocity, kTouchSlop;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -54,6 +54,11 @@ class ReaderController extends ChangeNotifier {
   int globalPage = 0;
   int totalPages = 1;
   bool layoutComplete = false;
+
+  /// The start place has landed on screen (first page shown, or the scroll
+  /// jump made). Until then [position] is only where the reader was asked to
+  /// open, and nothing may save it as the reader's place.
+  bool placed = false;
 
   _ReaderViewState? _view;
 
@@ -189,12 +194,12 @@ class _ReaderViewState extends State<ReaderView> {
 
   // Layout is done in slices at the start of a frame, each within a time
   // budget, so no frame waits on the rest of a long section.
-  static const Duration _sliceBudget = Duration(milliseconds: 6);
+  static const Duration _sliceBudget = Motion.layoutSlice;
 
   /// Filling in the rest of the book: 4 ms of work, then at least 4 ms free.
-  static const Duration _fillBudget = Duration(milliseconds: 4);
-  static const Duration _fillGap = Duration(milliseconds: 4);
-  static const Duration _firstBudget = Duration(milliseconds: 12);
+  static const Duration _fillBudget = Motion.layoutFill;
+  static const Duration _fillGap = Motion.layoutGap;
+  static const Duration _firstBudget = Motion.layoutFirst;
   static const int _publishMs = 250;
   bool _sliceQueued = false;
   final Stopwatch _lastPublish = Stopwatch()..start();
@@ -245,7 +250,12 @@ class _ReaderViewState extends State<ReaderView> {
 
   /// Paged finds its page in layout; Scroll opens at the top unless told.
   void _openAtPlace() {
-    if (widget.layoutMode == ReaderLayout.scroll && _c.position != (0, 0, 0)) _goTo(_c.position, animate: false);
+    if (widget.layoutMode != ReaderLayout.scroll) return;
+    if (_c.position == (0, 0, 0)) {
+      _c.placed = true;
+    } else {
+      _goTo(_c.position, animate: false);
+    }
   }
 
   @override
@@ -263,7 +273,10 @@ class _ReaderViewState extends State<ReaderView> {
       if (widget.layoutMode == ReaderLayout.scroll) {
         _goTo(_c.position, animate: false);
       } else {
-        _laidFor = null;
+        // The paged layout is kept (and is not filled while scrolling), so
+        // coming back to it only finds the place again.
+        _rejoin = true;
+        _scheduleSlice();
       }
     }
   }
@@ -304,8 +317,22 @@ class _ReaderViewState extends State<ReaderView> {
     const double colGap = 64;
     final double colW = widget.columns == 2 ? (w - colGap) / 2 : w;
     final Size page = Size(colW, view.height - _headH - _footH);
-    if (_layout != null && _laidFor == page && _styleFor == widget.style && _columnsFor == widget.columns) return;
+    final bool same = _layout != null && _laidFor == page && _styleFor == widget.style && _columnsFor == widget.columns;
+    if (same && !_rejoin) return;
     final (int, int, int) keep = _anchor ??= _c.position;
+    if (same) {
+      // Back from Continuous: the layout stands, the reader's place is found in it.
+      _rejoin = false;
+      _ready = false;
+      _pendingGoTo = null;
+      if (_layout!.advanceTo(keep.$1, keep.$2, keep.$3, _firstBudget)) {
+        _arrive(notify: false);
+      } else {
+        _hurry();
+      }
+      return;
+    }
+    _rejoin = false;
     if (_ready) {
       _stale?.dispose();
       _stale = _layout;
@@ -341,7 +368,15 @@ class _ReaderViewState extends State<ReaderView> {
     _pages?.dispose();
     _pages = PageController(initialPage: _index);
     _c.layoutComplete = l.complete;
+    _c.placed = true;
     _reportFor(_index, notify: notify);
+    // Built inside a frame (no notifying): the bars still hear of the new
+    // page count and place once it is over.
+    if (!notify) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _c._report();
+      });
+    }
     _publishProgress();
     if (!l.complete) _scheduleSlice();
   }
@@ -357,6 +392,9 @@ class _ReaderViewState extends State<ReaderView> {
   }
 
   Timer? _fillTimer;
+
+  /// Back in Paged with a layout that is still good: find the place in it.
+  bool _rejoin = false;
 
   /// While the reader's place (or a jump's) isn't laid out yet, a slice runs
   /// at the start of every frame: there is nothing else to show. The rest of
@@ -396,7 +434,8 @@ class _ReaderViewState extends State<ReaderView> {
 
   void _slice(Duration budget) {
     final Layout? l = _layout;
-    if (l == null) return;
+    // Continuous does not fill the pages (and must not move the place).
+    if (l == null || widget.layoutMode != ReaderLayout.paged) return;
     final (int, int, int) keep = _anchor ?? _c.position;
     if (!_ready) {
       if (l.advanceTo(keep.$1, keep.$2, keep.$3, budget)) {
@@ -419,10 +458,11 @@ class _ReaderViewState extends State<ReaderView> {
     // Sections laid out before the reader's move the page numbers: keep the
     // reader on the same words.
     final int now = _spreadOf(l.pageOf(keep.$1, keep.$2, keep.$3));
-    final bool moved = now != _index && _pages != null && _pages!.hasClients;
+    final bool moved = now != _index && _pages != null;
     if (moved) {
       _index = now;
-      _pages!.jumpToPage(now);
+      // A pager not on screen opens on _index when built (see _pager).
+      if (_pages!.hasClients) _pages!.jumpToPage(now);
     }
     if (moved || !more || _lastPublish.elapsedMilliseconds >= _publishMs) {
       _reportFor(_index, notify: false);
@@ -430,6 +470,26 @@ class _ReaderViewState extends State<ReaderView> {
       setState(() {});
     }
     if (more) _scheduleSlice();
+  }
+
+  /// A pager built anew (the first, or after one that left: the page turn or
+  /// the motion level changed) opens on its controller's initial page, made
+  /// for the page the reader was on when it arrived, and says nothing: it
+  /// showed page 3 under a header saying 200. It opens on the reader's page.
+  void _pager() {
+    final PageController? p = _pages;
+    if (p == null || p.hasClients || p.initialPage == _index) return;
+    p.dispose();
+    _pages = PageController(initialPage: _index);
+  }
+
+  /// The reader turned the pager (a swipe, a slide turn passing halfway).
+  void _onPagerPage(int i) {
+    _anchor = null;
+    _index = i;
+    _c.clearSelection();
+    widget.onSelection(const <Rect>[]);
+    _reportFor(i, notify: true);
   }
 
   void _reportFor(int spread, {required bool notify}) {
@@ -452,9 +512,15 @@ class _ReaderViewState extends State<ReaderView> {
 
   void _goTo((int, int, int) at, {required bool animate}) {
     if (widget.layoutMode == ReaderLayout.scroll) {
-      final int i = _flatIndex(at.$1, at.$2);
+      // Until the jump lands the list shows other text: not the reader's place.
+      _c.placed = false;
+      // The list is built around the place, at offset 0: a far jump walks no
+      // blocks (a list from the top builds every block above the target).
+      _anchorFlat = _flatIndex(at.$1, at.$2);
+      if (_scroll.hasClients) _scroll.jumpTo(0);
+      if (SchedulerBinding.instance.schedulerPhase != SchedulerPhase.persistentCallbacks) setState(() {});
       SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (_scroll.hasClients) _jumpToFlat(i, at.$3);
+        if (mounted) _landed();
       });
       return;
     }
@@ -496,13 +562,23 @@ class _ReaderViewState extends State<ReaderView> {
     );
   }
 
+  /// A swipe turns the page only when it is a fling: a drag that stops
+  /// (a slow drag, a vertical swipe the horizontal recognizer won by
+  /// default, the end of a selection drag) has no direction and used to
+  /// turn back a page.
+  void _flingTurn(DragEndDetails d) {
+    final double v = d.primaryVelocity ?? 0;
+    if (v.abs() < kMinFlingVelocity) return;
+    _turn(v < 0 ? 1 : -1);
+  }
+
   void _turn(int delta) {
     if (widget.layoutMode == ReaderLayout.scroll) {
       if (!_scroll.hasClients) return;
       final double step = _scroll.position.viewportDimension * 0.85 * delta;
       unawaited(
         _scroll.animateTo(
-          (_scroll.offset + step).clamp(0, _scroll.position.maxScrollExtent),
+          (_scroll.offset + step).clamp(_scroll.position.minScrollExtent, _scroll.position.maxScrollExtent),
           duration: Motion.of(context, Motion.pageTurn),
           curve: Motion.decelerate,
         ),
@@ -774,36 +850,53 @@ class _ReaderViewState extends State<ReaderView> {
 
   // ------------------------------------------------------------ scroll
 
-  late List<(int, int)> _flat = _flatten();
+  /// Blocks are numbered across the book: section [s] starts at `_starts[s]`.
+  late final List<int> _starts = () {
+    final List<int> starts = <int>[];
+    int n = 0;
+    for (final Section sec in _doc.sections) {
+      starts.add(n);
+      n += sec.blocks.length;
+    }
+    starts.add(n);
+    return starts;
+  }();
 
-  List<(int, int)> _flatten() => <(int, int)>[
-    for (int s = 0; s < _doc.sections.length; s++)
-      for (int b = 0; b < _doc.sections[s].blocks.length; b++) (s, b),
-  ];
+  int get _total => _starts.last;
 
-  int _flatIndex(int s, int b) {
-    final int i = _flat.indexOf((s, b));
-    return i < 0 ? 0 : i;
+  int _flatIndex(int s, int b) => (_starts[s.clamp(0, _doc.sections.length - 1)] + b).clamp(0, math.max(0, _total - 1));
+
+  (int, int) _blockAt(int i) {
+    int lo = 0, hi = _doc.sections.length - 1;
+    while (lo < hi) {
+      final int mid = (lo + hi + 1) >> 1;
+      if (_starts[mid] <= i) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return (lo, i - _starts[lo]);
   }
+
+  /// The block the scroll list is built around (offset 0): blocks before it
+  /// grow upward, the rest downward, so a place is reached without walking.
+  int _anchorFlat = 0;
+  final Key _centre = const ValueKey<String>('centre');
 
   /// The blocks on the tree now, by flat index: each registers in initState
   /// and leaves in dispose, so this is as big as the viewport, not the book.
   final Map<int, _ScrollBlockState> _mounted = <int, _ScrollBlockState>{};
   final GlobalKey _scrollSurface = GlobalKey();
 
-  void _jumpToFlat(int i, int offset, [int tries = 8]) {
-    final BuildContext? ctx = _mounted[i]?.context;
-    if (ctx != null && ctx.mounted) {
-      Scrollable.ensureVisible(ctx, alignment: 0.05);
-      return;
-    }
-    if (tries == 0 || !_scroll.hasClients) return;
-    // Not built yet: jump to an estimate (blocks above are only estimated
-    // until built, so it can take a few frames to land), then look again.
-    final double est = _scroll.position.maxScrollExtent * (i / math.max(1, _flat.length));
-    _scroll.jumpTo(est.clamp(0, _scroll.position.maxScrollExtent));
+  /// A scroll jump is over: the place on screen is the reader's again, and
+  /// it is read once the frame has laid it out.
+  void _landed() {
+    _c.placed = true;
     SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _jumpToFlat(i, offset, tries - 1);
+      if (!mounted) return;
+      _reportScroll();
+      _c._report();
     });
     SchedulerBinding.instance.ensureVisualUpdate();
   }
@@ -826,6 +919,7 @@ class _ReaderViewState extends State<ReaderView> {
 
   /// The first block whose box crosses the top of the viewport.
   void _reportScroll() {
+    if (!_c.placed) return;
     final double top = MediaQuery.paddingOf(context).top + 8;
     int? best;
     for (final MapEntry<int, _ScrollBlockState> e in _mounted.entries) {
@@ -835,7 +929,7 @@ class _ReaderViewState extends State<ReaderView> {
       if (r.localToGlobal(Offset.zero).dy + r.size.height > top) best = e.key;
     }
     if (best == null) return;
-    final (int s, int b) = _flat[best];
+    final (int s, int b) = _blockAt(best);
     if (_c.position.$1 != s || _c.position.$2 != b) {
       _c.position = (s, b, 0);
       _c.lastVisible = (s, b, 0);
@@ -879,19 +973,31 @@ class _ReaderViewState extends State<ReaderView> {
         headH: _headH,
         footH: _footH,
       );
+      if (widget.pageTurn == PageTurn.slide && !Motion.reduced(context)) _pager();
       final Widget pages = switch (widget.pageTurn) {
-        PageTurn.slide when !Motion.reduced(context) => PageView.builder(
-          controller: _pages,
-          itemCount: spreads,
-          onPageChanged: (int i) {
-            // A jump the engine made itself (relayout) already set _index.
-            if (i != _index) _anchor = null;
-            _index = i;
-            _c.clearSelection();
-            widget.onSelection(const <Rect>[]);
-            _reportFor(i, notify: true);
+        // Not PageView.onPageChanged: it reads the page clamped to the extent
+        // of the last layout, so a jump the engine makes before the pager is
+        // rebuilt with the new page count (a far jump, earlier chapters laid
+        // out in the background) reported an old page near the start, and the
+        // reader's place became that page. The page shown is read unclamped.
+        PageTurn.slide when !Motion.reduced(context) => NotificationListener<ScrollUpdateNotification>(
+          onNotification: (ScrollUpdateNotification n) {
+            final ScrollMetrics m = n.metrics;
+            if (n.depth != 0 || !m.hasViewportDimension || m.viewportDimension <= 0) return false;
+            // Against the pages known now, not the count this pager was built with.
+            final int last = _spreadOf(math.max(0, (_live?.knownPages ?? 1) - 1));
+            final int i = (m.pixels / m.viewportDimension).round().clamp(0, last);
+            if (i != _index) _onPagerPage(i);
+            return false;
           },
-          itemBuilder: (BuildContext context, int i) => spread(i),
+          child: PageView.builder(
+            // A new controller is a new pager, opening on its initial page: a
+            // pager keeps its old offset across a controller swap.
+            key: ObjectKey(_pages),
+            controller: _pages,
+            itemCount: spreads,
+            itemBuilder: (BuildContext context, int i) => spread(i),
+          ),
         ),
         PageTurn.curl || PageTurn.cover => TurnPager(
           key: _turner,
@@ -909,13 +1015,10 @@ class _ReaderViewState extends State<ReaderView> {
           },
         ),
         PageTurn.fade => GestureDetector(
-          onHorizontalDragEnd: (DragEndDetails d) => _turn((d.primaryVelocity ?? 0) < 0 ? 1 : -1),
+          onHorizontalDragEnd: _flingTurn,
           child: AnimatedSwitcher(duration: Motion.pageFade, child: spread(_index)),
         ),
-        _ => GestureDetector(
-          onHorizontalDragEnd: (DragEndDetails d) => _turn((d.primaryVelocity ?? 0) < 0 ? 1 : -1),
-          child: spread(_index),
-        ),
+        _ => GestureDetector(onHorizontalDragEnd: _flingTurn, child: spread(_index)),
       };
       return Stack(
         key: _surface,
@@ -1045,66 +1148,89 @@ class _ReaderViewState extends State<ReaderView> {
     ];
   }
 
+  Widget _scrollBlock(int i, double width) {
+    final (int s, int b) = _blockAt(i);
+    return _ScrollBlock(
+      key: ValueKey<int>(i),
+      index: i,
+      registry: _mounted,
+      doc: _doc,
+      section: s,
+      block: b,
+      width: width,
+      style: widget.style,
+      marks: _c.marks,
+      spoken: _c.spoken,
+      selection: _c.selection,
+      images: _images,
+      onTap: (int? global, String? href, Offset at) {
+        if (_c.selection != null) {
+          _c.clearSelection();
+          widget.onSelection(const <Rect>[]);
+          return;
+        }
+        if (href != null) return widget.onLink(href);
+        if (global != null) {
+          for (final Mark m in _c.marks) {
+            if (global >= m.from && global < m.to) return widget.onMarkTap(m.id, at);
+          }
+        }
+        widget.onCentreTap();
+      },
+      onSelect: ((int, int) range, List<Rect> rects, Offset at) {
+        _dragging = false;
+        _anchorWord = range;
+        _pressAt = at;
+        _c.selection = range;
+        _c._report();
+        widget.onSelection(rects);
+      },
+      onLongPressMove: _scrollLongPressMove,
+      onLongPressEnd: _endDrag,
+    );
+  }
+
   Widget _buildScroll(BuildContext context) => LayoutBuilder(
     builder: (BuildContext context, BoxConstraints box) {
       final double width = math.min(box.maxWidth - widget.style.margin * 2, widget.style.size * 38);
-      if (_flat.isEmpty) _flat = _flatten();
+      final double side = (box.maxWidth - width) / 2;
+      final double top = MediaQuery.paddingOf(context).top + 24;
+      final int at = _anchorFlat.clamp(0, _total);
       return Stack(
         key: _scrollSurface,
         fit: StackFit.expand,
         children: <Widget>[
           NotificationListener<ScrollNotification>(
             onNotification: _onScroll,
-            child: ListView.builder(
+            child: CustomScrollView(
               controller: _scroll,
-              padding: EdgeInsets.fromLTRB(
-                (box.maxWidth - width) / 2,
-                MediaQuery.paddingOf(context).top + 24,
-                (box.maxWidth - width) / 2,
-                120,
-              ),
-              itemCount: _flat.length,
-              itemBuilder: (BuildContext context, int i) {
-                final (int s, int b) = _flat[i];
-                return _ScrollBlock(
-                  key: ValueKey<int>(i),
-                  index: i,
-                  registry: _mounted,
-                  doc: _doc,
-                  section: s,
-                  block: b,
-                  width: width,
-                  style: widget.style,
-                  marks: _c.marks,
-                  spoken: _c.spoken,
-                  selection: _c.selection,
-                  images: _images,
-                  onTap: (int? global, String? href, Offset at) {
-                    if (_c.selection != null) {
-                      _c.clearSelection();
-                      widget.onSelection(const <Rect>[]);
-                      return;
-                    }
-                    if (href != null) return widget.onLink(href);
-                    if (global != null) {
-                      for (final Mark m in _c.marks) {
-                        if (global >= m.from && global < m.to) return widget.onMarkTap(m.id, at);
-                      }
-                    }
-                    widget.onCentreTap();
-                  },
-                  onSelect: ((int, int) range, List<Rect> rects, Offset at) {
-                    _dragging = false;
-                    _anchorWord = range;
-                    _pressAt = at;
-                    _c.selection = range;
-                    _c._report();
-                    widget.onSelection(rects);
-                  },
-                  onLongPressMove: _scrollLongPressMove,
-                  onLongPressEnd: _endDrag,
-                );
-              },
+              center: _centre,
+              // The place sits where the first block of a book does.
+              anchor: box.maxHeight > 0 ? (top / box.maxHeight).clamp(0.0, 0.5) : 0,
+              slivers: <Widget>[
+                // Before the place: block `at - 1` first, upward.
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(side, top, side, 0),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (BuildContext context, int k) => _scrollBlock(at - 1 - k, width),
+                      childCount: at,
+                      findChildIndexCallback: (Key key) => key is ValueKey<int> ? at - 1 - key.value : null,
+                    ),
+                  ),
+                ),
+                SliverPadding(
+                  key: _centre,
+                  padding: EdgeInsets.fromLTRB(side, 0, side, 120),
+                  sliver: SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (BuildContext context, int k) => _scrollBlock(at + k, width),
+                      childCount: _total - at,
+                      findChildIndexCallback: (Key key) => key is ValueKey<int> ? key.value - at : null,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
           if (_c.selection != null && !_dragging) ..._scrollHandles(),
@@ -1369,10 +1495,21 @@ class _PagePainter extends CustomPainter {
             );
           }
           if (b.kind == BlockKind.quote) {
-            canvas.drawRect(Rect.fromLTWH(0, f.rect.top + 2, 3, f.rect.height - 4), Paint()..color = s.theme.rule);
+            final bool rtl = s.directionFor(b) == TextDirection.rtl;
+            canvas.drawRect(
+              Rect.fromLTWH(rtl ? size.width - 3 : 0, f.rect.top + 2, 3, f.rect.height - 4),
+              Paint()..color = s.theme.rule,
+            );
           }
           if (f.bulletPainter != null) {
-            f.bulletPainter!.paint(canvas, Offset(f.rect.left - f.bulletPainter!.width - s.size * 0.5, f.rect.top));
+            final bool rtl = s.directionFor(b) == TextDirection.rtl;
+            f.bulletPainter!.paint(
+              canvas,
+              Offset(
+                rtl ? f.rect.right + s.size * 0.5 : f.rect.left - f.bulletPainter!.width - s.size * 0.5,
+                f.rect.top,
+              ),
+            );
           }
           if (b.checked != null && f.start == 0) {
             final TextPainter box = TextPainter(
@@ -1387,10 +1524,26 @@ class _PagePainter extends CustomPainter {
               ),
               textDirection: TextDirection.ltr,
             )..layout();
-            box.paint(canvas, Offset(f.rect.left - 28, f.rect.top + (s.size * s.lineHeight - 20) / 2));
+            box.paint(
+              canvas,
+              Offset(
+                s.directionFor(b) == TextDirection.rtl ? f.rect.right + 8 : f.rect.left - 28,
+                f.rect.top + (s.size * s.lineHeight - 20) / 2,
+              ),
+            );
             box.dispose();
           }
-          f.paintText(canvas);
+          if (f.scroll != null) {
+            // Wide code: scrolled inside its padding, the box stays put.
+            canvas
+              ..save()
+              ..clipRect(Rect.fromLTRB(f.rect.left, f.rect.top - 1, size.width - f.rect.left, f.rect.bottom + 1))
+              ..translate(-f.scroll!.value, 0);
+            f.paintText(canvas);
+            canvas.restore();
+          } else {
+            f.paintText(canvas);
+          }
       }
     }
   }
@@ -1447,7 +1600,8 @@ class _TableScrollerState extends State<_TableScroller> {
   Widget build(BuildContext context) => SingleChildScrollView(
     scrollDirection: Axis.horizontal,
     controller: _c,
-    child: SizedBox(width: widget.fragment.rect.width, height: widget.fragment.rect.height),
+    // Padding on both sides (a table has none), so the last column ends at the edge.
+    child: SizedBox(width: widget.fragment.rect.right + widget.fragment.rect.left, height: widget.fragment.rect.height),
   );
 }
 
@@ -1622,7 +1776,13 @@ class _ScrollBlockState extends State<_ScrollBlock> {
               ],
             ),
           ),
-        SizedBox(height: s.spaceBefore(b, prev)),
+        SizedBox(
+          height: s.spaceBefore(
+            b,
+            prev,
+            opens: widget.block > 0 && chapterOpeners(widget.doc).contains((widget.section, widget.block - 1)),
+          ),
+        ),
         GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTapUp: (TapUpDetails d) {

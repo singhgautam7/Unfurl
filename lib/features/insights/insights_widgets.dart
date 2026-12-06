@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart' show SemanticsProperties;
 
 import '../../core/motion/kit.dart';
 import '../../core/theme/app_theme.dart';
@@ -169,6 +170,7 @@ class BarChart extends StatefulWidget {
     this.radius = 5,
     this.showValues = false,
     this.semanticLabel,
+    this.tips,
     super.key,
   });
 
@@ -182,6 +184,10 @@ class BarChart extends StatefulWidget {
   final bool showValues;
   final String? semanticLabel;
 
+  /// One line per bar ("Tue, 3 Dec · 42 min read"): shown in a popup when the bar is touched, and read
+  /// out as the bar's semantics label. Without it the bars are not interactive.
+  final List<String>? tips;
+
   @override
   State<BarChart> createState() => _BarChartState();
 }
@@ -192,29 +198,42 @@ class _BarChartState extends State<BarChart> {
   List<int>? _prev; // null: the last change had a different bar count
   int _version = 0;
 
+  /// The touched bar. Local to the chart: a touch repaints the chart and nothing else.
+  int? _sel;
+
   @override
   void didUpdateWidget(BarChart old) {
     super.didUpdateWidget(old);
     if (listEquals(old.values, widget.values)) return;
     _prev = old.values.length == widget.values.length ? old.values : null;
     _version++;
+    _sel = null;
+  }
+
+  int _at(double dx, double width) {
+    final int n = widget.values.length;
+    final double slot = (width - widget.gap * (n - 1)) / n;
+    return (dx / (slot + widget.gap)).floor().clamp(0, n - 1);
+  }
+
+  void _select(int? i) {
+    if (i == _sel) return;
+    if (i != null) Haptics.tick();
+    setState(() => _sel = i);
   }
 
   @override
   Widget build(BuildContext context) {
     final UnfurlColors c = context.colors;
     final double valueSpace = widget.showValues ? 16 : 0;
-    return Semantics(
-      container: widget.semanticLabel != null,
-      label: widget.semanticLabel,
-      excludeSemantics: widget.semanticLabel != null,
-      child: ChartDrawIn(
-        kind: ChartKind.bars,
-        count: widget.values.length,
-        builder: (BuildContext context, ChartProgress p) => SpringValue(
-          target: _version.toDouble(),
-          builder: (BuildContext context, double v) => SizedBox(
-            height: widget.height + valueSpace + 16,
+    final List<String>? tips = widget.tips != null && widget.tips!.length == widget.values.length ? widget.tips : null;
+    final int? sel = tips == null ? null : _sel;
+    Widget chart(ChartProgress p, double v, double width) => SizedBox(
+      height: widget.height + valueSpace + 16,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: <Widget>[
+          Positioned.fill(
             child: RepaintBoundary(
               child: CustomPaint(
                 size: Size.infinite,
@@ -224,6 +243,8 @@ class _BarChartState extends State<BarChart> {
                   morph: (1 + v - _version).clamp(0.0, 1.0),
                   labels: widget.labels,
                   highlight: widget.highlight,
+                  selected: sel,
+                  tips: tips,
                   plot: widget.height,
                   valueSpace: valueSpace,
                   barMaxWidth: widget.barMaxWidth,
@@ -241,8 +262,117 @@ class _BarChartState extends State<BarChart> {
               ),
             ),
           ),
+          if (tips != null)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedSwitcher(
+                  duration: Motion.of(context, Motion.fast),
+                  switchInCurve: Motion.curveOf(context, Motion.decelerate),
+                  child: sel == null
+                      ? const SizedBox.shrink(key: ValueKey<int>(-1))
+                      : _BarTip(
+                          key: ValueKey<int>(sel),
+                          text: tips[sel],
+                          width: width,
+                          centre: _centre(sel, width),
+                          barTop: _barTop(sel, valueSpace),
+                        ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+    return Semantics(
+      container: widget.semanticLabel != null,
+      label: widget.semanticLabel,
+      excludeSemantics: widget.semanticLabel != null && tips == null,
+      child: ChartDrawIn(
+        kind: ChartKind.bars,
+        count: widget.values.length,
+        builder: (BuildContext context, ChartProgress p) => SpringValue(
+          target: _version.toDouble(),
+          builder: (BuildContext context, double v) => LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints box) {
+              final Widget w = chart(p, v, box.maxWidth);
+              if (tips == null) return w;
+              // A touch or a drag picks the nearest column; a touch outside the chart lets go.
+              return TapRegion(
+                onTapOutside: (_) => _select(null),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (TapUpDetails d) {
+                    final int i = _at(d.localPosition.dx, box.maxWidth);
+                    _select(i == _sel ? null : i);
+                  },
+                  onHorizontalDragStart: (DragStartDetails d) => _select(_at(d.localPosition.dx, box.maxWidth)),
+                  onHorizontalDragUpdate: (DragUpdateDetails d) => _select(_at(d.localPosition.dx, box.maxWidth)),
+                  child: w,
+                ),
+              );
+            },
+          ),
         ),
       ),
+    );
+  }
+
+  double _centre(int i, double width) {
+    final int n = widget.values.length;
+    final double slot = (width - widget.gap * (n - 1)) / n;
+    return i * (slot + widget.gap) + slot / 2;
+  }
+
+  double _barTop(int i, double valueSpace) {
+    final int max = widget.values.fold<int>(1, math.max);
+    final int v = widget.values[i];
+    final double h = v == 0 ? 2 : math.max(3, v / max * widget.height);
+    return valueSpace + widget.height - h;
+  }
+}
+
+/// The popup: above the touched bar, kept inside the chart's width and top edge.
+class _BarTip extends StatelessWidget {
+  const _BarTip({required this.text, required this.width, required this.centre, required this.barTop, super.key});
+
+  final String text;
+  final double width;
+  final double centre;
+  final double barTop;
+
+  static const double _padX = 10;
+  static const double _padY = 6;
+
+  @override
+  Widget build(BuildContext context) {
+    final UnfurlColors c = context.colors;
+    final TextStyle style = UnfurlType.label.copyWith(height: 1.2, color: c.onInverseSurface);
+    final TextPainter tp = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: Directionality.of(context),
+      maxLines: 1,
+    )..layout();
+    final double w = math.min(width, tp.width + 2 * _padX + 1);
+    final double h = tp.height + 2 * _padY;
+    tp.dispose();
+    final double left = (centre - w / 2).clamp(0, math.max(0, width - w));
+    final double top = math.max(0, barTop - h - Space.xs);
+    return Stack(
+      clipBehavior: Clip.none,
+      children: <Widget>[
+        Positioned(
+          left: left,
+          top: top,
+          width: w,
+          height: h,
+          child: DecoratedBox(
+            decoration: BoxDecoration(color: c.inverseSurface, borderRadius: BorderRadius.circular(Radii.chip)),
+            child: Center(
+              child: Text(text, maxLines: 1, softWrap: false, overflow: TextOverflow.ellipsis, style: style),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -252,6 +382,8 @@ class _BarsPainter extends CustomPainter {
     required this.values,
     required this.labels,
     required this.highlight,
+    required this.selected,
+    required this.tips,
     required this.plot,
     required this.valueSpace,
     required this.barMaxWidth,
@@ -272,6 +404,8 @@ class _BarsPainter extends CustomPainter {
   final List<int> values;
   final List<String> labels;
   final int? highlight;
+  final int? selected;
+  final List<String>? tips;
   final double plot;
   final double valueSpace;
   final double barMaxWidth;
@@ -322,7 +456,9 @@ class _BarsPainter extends CustomPainter {
         final double was = before == null ? 0 : (pv == 0 ? 2 : math.max(3, pv / pmax * plot));
         h = was + (now - was) * morph;
       }
-      p.color = v == 0 ? stub : (i == highlight ? hi : bar);
+      final Color fill = v == 0 ? stub : (i == highlight ? hi : bar);
+      // One bar picked: the others step back (Kuber's 38%).
+      p.color = selected == null || i == selected ? fill : fill.withValues(alpha: fill.a * 0.38);
       canvas.drawRRect(
         RRect.fromRectAndCorners(
           Rect.fromLTWH(cx - w / 2, base - h, w, h),
@@ -340,6 +476,27 @@ class _BarsPainter extends CustomPainter {
     }
   }
 
+  /// One node per bar, labelled with the popup's text, when the bars can be touched.
+  @override
+  SemanticsBuilderCallback? get semanticsBuilder {
+    final List<String>? t = tips;
+    if (t == null) return null;
+    return (Size size) {
+      final int n = t.length;
+      final double slot = (size.width - gap * (n - 1)) / n;
+      return <CustomPainterSemantics>[
+        for (int i = 0; i < n; i++)
+          CustomPainterSemantics(
+            rect: Rect.fromLTWH(i * (slot + gap), 0, slot + (i < n - 1 ? gap : 0), size.height),
+            properties: SemanticsProperties(label: t[i], textDirection: direction, selected: i == selected),
+          ),
+      ];
+    };
+  }
+
+  @override
+  bool shouldRebuildSemantics(_BarsPainter old) => selected != old.selected || !listEquals(tips, old.tips);
+
   @override
   bool shouldRepaint(_BarsPainter old) =>
       old.progress.linear != progress.linear ||
@@ -348,6 +505,8 @@ class _BarsPainter extends CustomPainter {
       old.bar != bar ||
       old.hi != hi ||
       old.highlight != highlight ||
+      old.selected != selected ||
+      !listEquals(old.tips, tips) ||
       old.plot != plot ||
       old.valueSpace != valueSpace ||
       old.barMaxWidth != barMaxWidth ||
@@ -382,7 +541,7 @@ class Heatmap extends StatelessWidget {
       children: <Widget>[
         Semantics(
           container: true,
-          label: '$read days with reading in the last 12 months',
+          label: '$read ${read == 1 ? 'day' : 'days'} with reading in the last 12 months',
           excludeSemantics: true,
           child: LayoutBuilder(
             builder: (BuildContext context, BoxConstraints box) {

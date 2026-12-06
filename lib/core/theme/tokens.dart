@@ -105,3 +105,24 @@ abstract final class ComfortSpec {
   /// A volume key scrolls this much of the viewport in continuous modes.
   static const double volumeScrollFraction = 0.9;
 }
+
+/// The shared slider (`AppSlider`, the page scrubber): Material 3's thick rounded track with a vertical bar
+/// thumb and a gap either side. Slim at rest; while pressed the track thickens and the thumb grows taller.
+abstract final class SliderSpec {
+  static const double trackRest = 6;
+  static const double trackActive = 14;
+  static const double thumbWidth = 4;
+  static const double thumbRest = 28;
+  static const double thumbActive = 44;
+
+  /// Between the thumb and each part of the track.
+  static const double gap = 6;
+
+  /// The track's ends where it meets the gap: a small radius, as Material 3's.
+  static const double innerRadius = 2;
+
+  /// The "where you were" mark: width, height, and its distance above the track's centre.
+  static const double tickWidth = 2;
+  static const double tickHeight = 6;
+  static const double tickRise = 14;
+}

@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/files.dart';
+import '../../core/library/library.dart';
+import '../../core/providers.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/palette.dart';
 import '../../core/theme/tokens.dart';
@@ -17,7 +19,10 @@ import '../../design_system/app_icon.dart';
 import '../../design_system/app_snackbar.dart';
 import '../../design_system/buttons.dart';
 import '../../design_system/chips.dart';
+import '../../core/motion/motion.dart';
 import '../../design_system/search_field.dart';
+import '../reader/chrome.dart';
+import '../../formats/format_problem.dart';
 import '../../formats/format_registry.dart';
 import '../../formats/office/sheets.dart';
 import '../viewer/document_screen.dart';
@@ -40,34 +45,103 @@ class SheetScreen extends ConsumerStatefulWidget {
 class _SheetScreenState extends ConsumerState<SheetScreen> {
   List<SheetData>? _sheets;
   bool _failed = false;
+  FormatProblem? _problem;
+  late final Library _library;
   int _sheet = 0;
   (int, int)? _selected;
   bool _searching = false;
   String _query = '';
   List<(int, int)> _hits = const <(int, int)>[];
   int _hit = 0;
+  int _session = 0;
+  bool _resultsOpen = false;
+  Timer? _searchTimer;
+  final TextEditingController _searchText = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   final GlobalKey<SheetGridState> _grid = GlobalKey<SheetGridState>();
 
   @override
   void initState() {
     super.initState();
+    _library = ref.read(libraryProvider);
     unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _searchTimer?.cancel();
+    _searchText.dispose();
+    _searchFocus.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
     try {
       final Uint8List? bytes = await Files.readAll(widget.doc.ref.uri);
-      if (bytes == null) throw const FormatException();
+      if (bytes == null) return _fail();
       final String ext = widget.doc.ref.extension;
       final List<SheetData> sheets = await _parse(bytes, ext);
       if (sheets.isEmpty) throw const FormatException();
       if (mounted) setState(() => _sheets = sheets);
+    } on FormatProblem catch (p) {
+      _fail(p);
     } catch (_) {
-      if (mounted) setState(() => _failed = true);
+      _fail(null, true);
+    }
+  }
+
+  /// Damaged or too large leaves Home and Recents unless read before (`Library.unreadable`);
+  /// lost access (no [damaged], no problem) only shows the state.
+  void _fail([FormatProblem? p, bool damaged = false]) {
+    if (p != null || damaged) unawaited(_library.unreadable(widget.doc.fingerprint));
+    if (mounted) {
+      setState(() {
+        _problem = p;
+        _failed = true;
+      });
     }
   }
 
   static Future<List<SheetData>> _parse(Uint8List bytes, String ext) => Isolate.run(() => Sheets.parse(bytes, ext));
+
+  void _searchSoon(String q) {
+    _searchTimer?.cancel();
+    _searchTimer = Timer(Motion.searchDelay, () {
+      if (mounted) _search(q);
+    });
+  }
+
+  /// The keyboard opens once, here: the field has no autofocus.
+  void _openSearch() {
+    setState(() => _searching = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _searching) _searchFocus.requestFocus();
+    });
+  }
+
+  void _closeSearch() {
+    _searchTimer?.cancel();
+    dismissKeyboard();
+    _searchText.clear();
+    setState(() {
+      _searching = false;
+      _query = '';
+      _hits = const <(int, int)>[];
+      _resultsOpen = false;
+    });
+  }
+
+  void _step(int d) {
+    if (_hits.isEmpty) return;
+    setState(() => _hit = (_hit + d) % _hits.length);
+    _select(_hits[_hit]);
+  }
+
+  String get _summary {
+    if (_hits.isEmpty) return 'No results';
+    final String n = '${_hits.length}${_hits.length >= 1000 ? '+' : ''}';
+    return _hits.length == 1 ? '1 result' : '${_hit + 1} of $n results';
+  }
 
   void _search(String q) {
     final String n = q.trim().toLowerCase();
@@ -84,6 +158,7 @@ class _SheetScreenState extends ConsumerState<SheetScreen> {
       _query = n;
       _hits = hits;
       _hit = 0;
+      _session++;
     });
     if (hits.isNotEmpty) _select(hits.first);
   }
@@ -95,155 +170,141 @@ class _SheetScreenState extends ConsumerState<SheetScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_problem != null) return problemState(context, widget.doc.ref, _problem!);
     if (_failed) return corruptState(context, widget.doc.ref);
     final UnfurlColors c = context.colors;
     final List<SheetData>? sheets = _sheets;
     if (sheets == null) return OpeningCard(ref: widget.doc.ref);
     final SheetData s = sheets[_sheet];
     final (int, int)? sel = _selected;
-    return Scaffold(
-      backgroundColor: c.surface,
-      body: SafeArea(
-        bottom: false,
-        child: Column(
+    return PopScope(
+      canPop: !_searching,
+      onPopInvokedWithResult: (bool did, Object? _) {
+        if (!did) searchBack(context, _closeSearch);
+      },
+      child: Scaffold(
+        // The keyboard rides over the grid, as in the reader: no resize of the cells.
+        resizeToAvoidBottomInset: false,
+        backgroundColor: c.surface,
+        body: Stack(
           children: <Widget>[
-            Container(
-              height: 64,
-              padding: const EdgeInsets.fromLTRB(Space.xs, 6, Space.xs, Space.sm),
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: c.outline)),
-              ),
-              child: _searching
-                  ? Row(
-                      children: <Widget>[
-                        const SizedBox(width: Space.sm),
-                        Expanded(
-                          child: SearchField(
-                            hint: 'Search in sheet',
-                            autofocus: true,
-                            height: 48,
-                            onChanged: _search,
-                            trailing: _query.isEmpty
-                                ? null
-                                : Text(
-                                    _hits.isEmpty ? 'No results' : '${_hit + 1} of ${_hits.length}',
-                                    style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
-                                  ),
-                          ),
+            Column(
+              children: <Widget>[
+                ReaderTopBar(
+                  title: widget.doc.ref.name,
+                  onBack: () => Navigator.of(context).maybePop(),
+                  actions: <Widget>[
+                    Builder(
+                      builder: (BuildContext b) => AppIconButton(
+                        icon: AppIcons.moreHoriz,
+                        semanticLabel: 'More options',
+                        onPressed: () => officeOverflow(
+                          context,
+                          b,
+                          widget.doc,
+                          searchLabel: 'Search in sheet',
+                          onSearch: _openSearch,
+                          text: s.rows.map((List<String> r) => r.join('\t')).join('\n'),
+                          facts: <(String, String)>[
+                            ('Name', widget.doc.ref.name),
+                            ('Size', '${Files.size(widget.doc.ref.size)} · ${Formats.labelOf(widget.doc.ref.name)}'),
+                            ('Sheets', '${sheets.length}'),
+                            ('This sheet', '${s.rows.length} rows · ${s.columns} columns'),
+                          ],
                         ),
-                        AppIconButton(
-                          icon: AppIcons.arrowDown,
-                          filled: false,
-                          semanticLabel: 'Next result',
-                          onPressed: _hits.isEmpty
-                              ? null
-                              : () {
-                                  setState(() => _hit = (_hit + 1) % _hits.length);
-                                  _select(_hits[_hit]);
-                                },
-                        ),
-                        AppIconButton(
-                          icon: AppIcons.close,
-                          filled: false,
-                          semanticLabel: 'Close search',
-                          onPressed: () => setState(() => _searching = false),
-                        ),
-                      ],
-                    )
-                  : Row(
-                      spacing: 2,
-                      children: <Widget>[
-                        AppIconButton(
-                          icon: AppIcons.back,
-                          filled: false,
-                          semanticLabel: 'Back',
-                          onPressed: () => Navigator.of(context).maybePop(),
-                        ),
-                        Expanded(
-                          child: Text(
-                            widget.doc.ref.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: UnfurlType.titleMedium.copyWith(color: c.onSurface),
-                          ),
-                        ),
-                        AppIconButton(
-                          icon: AppIcons.search,
-                          filled: false,
-                          semanticLabel: 'Search in sheet',
-                          onPressed: () => setState(() => _searching = true),
-                        ),
-                        Builder(
-                          builder: (BuildContext b) => AppIconButton(
-                            icon: AppIcons.moreVert,
-                            filled: false,
-                            semanticLabel: 'More options',
-                            onPressed: () => officeOverflow(
-                              context,
-                              b,
-                              widget.doc,
-                              text: s.rows.map((List<String> r) => r.join('\t')).join('\n'),
-                              facts: <(String, String)>[
-                                ('Name', widget.doc.ref.name),
-                                (
-                                  'Size',
-                                  '${Files.size(widget.doc.ref.size)} · ${Formats.labelOf(widget.doc.ref.name)}',
-                                ),
-                                ('Sheets', '${sheets.length}'),
-                                ('This sheet', '${s.rows.length} rows · ${s.columns} columns'),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-            ),
-            Expanded(
-              child: Stack(
-                children: <Widget>[
-                  Positioned.fill(
-                    child: SheetGrid(
-                      key: _grid,
-                      sheet: s,
-                      selected: sel,
-                      hits: _hits.toSet(),
-                      onSelect: (int r, int col) => setState(() => _selected = (r, col)),
-                    ),
-                  ),
-                  if (sel != null)
-                    Positioned(
-                      left: 12,
-                      right: 12,
-                      bottom: 12,
-                      child: _CellStrip(sheet: s, cell: sel, onClose: () => setState(() => _selected = null)),
-                    ),
-                ],
-              ),
-            ),
-            if (sheets.length > 1)
-              Container(
-                decoration: BoxDecoration(
-                  color: c.surface,
-                  border: Border(top: BorderSide(color: c.outline)),
-                ),
-                padding: EdgeInsets.only(top: 10, bottom: math.max(16, MediaQuery.paddingOf(context).bottom)),
-                child: ChipRow(
-                  children: <Widget>[
-                    for (int i = 0; i < sheets.length; i++)
-                      PillChip(
-                        label: sheets[i].name,
-                        selected: i == _sheet,
-                        onTap: () => setState(() {
-                          _sheet = i;
-                          _selected = null;
-                          _hits = const <(int, int)>[];
-                        }),
                       ),
+                    ),
                   ],
                 ),
-              )
-            else
-              SizedBox(height: MediaQuery.paddingOf(context).bottom),
+                Expanded(
+                  child: Stack(
+                    children: <Widget>[
+                      Positioned.fill(
+                        child: SheetGrid(
+                          key: _grid,
+                          sheet: s,
+                          selected: sel,
+                          hits: _hits.toSet(),
+                          onSelect: (int r, int col) => setState(() => _selected = (r, col)),
+                        ),
+                      ),
+                      if (sel != null)
+                        Positioned(
+                          left: 12,
+                          right: 12,
+                          bottom: 12,
+                          child: _CellStrip(sheet: s, cell: sel, onClose: () => setState(() => _selected = null)),
+                        ),
+                    ],
+                  ),
+                ),
+                if (sheets.length > 1)
+                  Container(
+                    decoration: BoxDecoration(
+                      color: c.surface,
+                      border: Border(top: BorderSide(color: c.outline)),
+                    ),
+                    padding: EdgeInsets.only(top: 10, bottom: math.max(16, MediaQuery.paddingOf(context).bottom)),
+                    child: ChipRow(
+                      children: <Widget>[
+                        for (int i = 0; i < sheets.length; i++)
+                          PillChip(
+                            label: sheets[i].name,
+                            selected: i == _sheet,
+                            onTap: () => setState(() {
+                              _sheet = i;
+                              _selected = null;
+                              _hits = const <(int, int)>[];
+                            }),
+                          ),
+                      ],
+                    ),
+                  )
+                else
+                  SizedBox(height: MediaQuery.paddingOf(context).bottom),
+              ],
+            ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: ChromeSwitch(
+                showAlternate: _searching,
+                primary: const SizedBox.shrink(),
+                alternate: SearchHeader(
+                  hint: 'Search in sheet',
+                  controller: _searchText,
+                  focusNode: _searchFocus,
+                  onChanged: _searchSoon,
+                  onClose: _closeSearch,
+                ),
+              ),
+            ),
+            SearchStepper(visible: _searching && _hits.isNotEmpty, onPrevious: () => _step(-1), onNext: () => _step(1)),
+            SearchResultsPanel(
+              visible: _searching && _query.isNotEmpty,
+              summary: _summary,
+              count: _hits.length,
+              current: _hit,
+              session: _session,
+              open: _resultsOpen,
+              onToggle: () => setState(() => _resultsOpen = !_resultsOpen),
+              itemBuilder: (BuildContext context, int i, bool cur) {
+                final (int r, int col) = _hits[i];
+                final String t = s.rows[r][col];
+                return SearchHitRow(
+                  label: '${Sheets.column(col)}${r + 1}',
+                  text: t,
+                  at: math.max(0, t.toLowerCase().indexOf(_query)),
+                  length: _query.length,
+                  current: cur,
+                  onTap: () {
+                    setState(() => _hit = i);
+                    _select(_hits[i]);
+                  },
+                );
+              },
+            ),
           ],
         ),
       ),

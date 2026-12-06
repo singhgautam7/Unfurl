@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../core/motion/kit.dart';
 import '../core/theme/app_theme.dart';
@@ -25,6 +27,8 @@ class SearchField extends StatefulWidget {
     this.onSubmitted,
     this.height = 48,
     this.onBack,
+    this.onClose,
+    this.focusRing = true,
     super.key,
   });
 
@@ -37,6 +41,13 @@ class SearchField extends StatefulWidget {
   final Widget? trailing;
   final double height;
   final VoidCallback? onBack;
+
+  /// A field that lives in its own bar (reader search): the trailing x is always there, clears first and,
+  /// with nothing left to clear, calls this.
+  final VoidCallback? onClose;
+
+  /// False keeps the outline neutral while focused.
+  final bool focusRing;
 
   @override
   State<SearchField> createState() => _SearchFieldState();
@@ -67,7 +78,7 @@ class _SearchFieldState extends State<SearchField> {
   @override
   Widget build(BuildContext context) {
     final UnfurlColors c = context.colors;
-    final bool focused = _focus.hasFocus;
+    final bool focused = _focus.hasFocus && widget.focusRing;
     final TextStyle text = UnfurlType.body.copyWith(height: 1.3, color: c.onSurface);
     final double line = MediaQuery.textScalerOf(context).scale(text.fontSize ?? 15) * (text.height ?? 1.3);
     return GestureDetector(
@@ -79,7 +90,7 @@ class _SearchFieldState extends State<SearchField> {
         constraints: BoxConstraints(minHeight: widget.height),
         padding: EdgeInsets.only(
           left: widget.onBack == null ? 18 : 0,
-          right: _controller.text.isEmpty && widget.trailing == null ? 18 : 2,
+          right: _controller.text.isEmpty && widget.trailing == null && widget.onClose == null ? 18 : 2,
         ),
         decoration: BoxDecoration(color: c.surfaceContainer, borderRadius: BorderRadius.circular(widget.height)),
         // Painted over, so the ring takes no room and the pill stays 48dp.
@@ -123,12 +134,13 @@ class _SearchFieldState extends State<SearchField> {
               ),
             ),
             ?widget.trailing,
-            if (_controller.text.isNotEmpty)
+            if (_controller.text.isNotEmpty || widget.onClose != null)
               AppIconButton(
                 icon: AppIcons.close,
                 filled: false,
-                semanticLabel: 'Clear search',
+                semanticLabel: _controller.text.isEmpty ? 'Close search' : 'Clear search',
                 onPressed: () {
+                  if (_controller.text.isEmpty) return widget.onClose?.call();
                   _controller.clear();
                   widget.onChanged('');
                 },
@@ -138,6 +150,36 @@ class _SearchFieldState extends State<SearchField> {
       ),
     );
   }
+}
+
+/// Takes the keyboard down and forgets which field held focus. A route keeps
+/// its focused field and gives it focus back when it is on top again, so a
+/// field left focused under a sheet or a pushed page would reopen the keyboard
+/// when that route pops.
+void dismissKeyboard() {
+  FocusManager.instance.primaryFocus?.unfocus();
+  // Also hides an IME the platform kept up (a field that lost its focus node before the pop).
+  unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+}
+
+/// Back while search is open. With the keyboard up (a window inset) it only puts the keyboard away, as Android's
+/// own Back does when the IME takes the key; some devices hand the key to the app as well, and one press must
+/// not do both. With the keyboard away it runs [close]. Every viewer's search `PopScope` calls this.
+void searchBack(BuildContext context, VoidCallback close) {
+  if (View.of(context).viewInsets.bottom > 0) return dismissKeyboard();
+  close();
+}
+
+/// Keeps the text field's focus (and so its keyboard) through [action]: whatever the action does, a field that had
+/// focus when it started has it when it ends. For the controls beside a search field (previous, next).
+void keepingFocus(VoidCallback action) {
+  final FocusNode? field = FocusManager.instance.primaryFocus;
+  final bool text = field?.context?.findAncestorWidgetOfExactType<EditableText>() != null;
+  action();
+  if (!text) return;
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (field != null && field.context?.mounted == true && !field.hasFocus) field.requestFocus();
+  });
 }
 
 /// A [TextEditingController] that lives as long as the widget: for text fields
@@ -162,6 +204,12 @@ class _TextControllerScopeState extends State<TextControllerScope> {
     super.dispose();
   }
 
+  /// Closing the sheet (any pop) puts the keyboard away with it.
   @override
-  Widget build(BuildContext context) => widget.builder(context, _c);
+  Widget build(BuildContext context) => PopScope(
+    onPopInvokedWithResult: (bool didPop, Object? result) {
+      if (didPop) dismissKeyboard();
+    },
+    child: widget.builder(context, _c),
+  );
 }

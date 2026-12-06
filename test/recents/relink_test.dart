@@ -85,6 +85,23 @@ void main() {
     await expectKept();
   });
 
+  test('Remove from Recents releases the file grant, then the file reads as "open it again from the app"', () async {
+    final List<String> released = <String>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      MethodCall c,
+    ) async {
+      final Map<Object?, Object?> a = (c.arguments as Map<Object?, Object?>?) ?? const <Object?, Object?>{};
+      if (c.method == 'releaseFile') released.add(a['uri']! as String);
+      return c.method == 'probeFile' ? <String, Object?>{'sdk': 36} : null;
+    });
+    await lib.forgetRecent(kOld);
+    expect(released, <String>[kOld]);
+    // Back in Recents with the grant gone: nothing can read it and nothing says where it was.
+    await lib.addRecent(const DocRef(uri: kOld, name: 'abc.pdf', size: 9), 'fp1');
+    final (DocRef? found, AccessProblem? p) = await lib.locate(const DocRef(uri: kOld, name: 'abc.pdf'));
+    expect((found, p!.state), (null, FileAccess.unknown));
+  });
+
   test('a WhatsApp file with no location is unknown and names the sender', () async {
     final (DocRef? found, AccessProblem? p) = await lib.locate(const DocRef(uri: kOld, name: 'abc.pdf'));
     expect(found, isNull);
@@ -107,5 +124,31 @@ void main() {
     );
     final (DocRef? found, AccessProblem? p) = await lib.locate(const DocRef(uri: kOld, name: 'abc.pdf'));
     expect((found?.uri, p), (kNew, null));
+  });
+
+  test('a granted folder scanned but not yet fingerprinted still finds the file', () async {
+    final int folder = await db
+        .into(db.folders)
+        .insert(FoldersCompanion.insert(uri: 'content://tree', name: 'Book', addedAt: DateTime(2026)));
+    await db
+        .into(db.entries)
+        .insert(
+          EntriesCompanion.insert(
+            folderId: folder,
+            docId: 'primary:Download/Book/abc.pdf',
+            uri: kNew,
+            parent: '',
+            name: 'abc.pdf',
+            ext: 'pdf',
+            isDir: false,
+            size: const Value<int>(9),
+          ),
+        );
+    platform(readable: <String>{kNew});
+    lib.fingerprinter = (String uri) async => uri == kNew ? 'fp1' : null;
+    final (DocRef? found, AccessProblem? p) = await lib.locate(const DocRef(uri: kOld, name: 'abc.pdf', size: 9));
+    expect((found?.uri, p), (kNew, null));
+    lib.fingerprinter = (String uri) async => 'other';
+    expect((await lib.locate(const DocRef(uri: kOld, name: 'abc.pdf', size: 9))).$1, isNull);
   });
 }

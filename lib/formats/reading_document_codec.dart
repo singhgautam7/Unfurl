@@ -13,7 +13,7 @@ import 'reading_document.dart';
 /// that [ReadingDocument] computes (`start`, `length`, `text`) are not stored.
 abstract final class ReadingDocumentCodec {
   /// Bump on any change to the byte layout.
-  static const int version = 1;
+  static const int version = 3;
 
   static const List<int> _magic = <int>[0x55, 0x4E, 0x52, 0x46]; // UNRF
 
@@ -69,6 +69,42 @@ abstract final class ReadingDocumentCodec {
     return w.finish();
   }
 
+  static void _writeRuns(_Writer w, List<Inline> runs) {
+    w.uint(runs.length);
+    for (final Inline r in runs) {
+      w.byte(
+        (r.bold ? _bold : 0) |
+            (r.italic ? _italic : 0) |
+            (r.mono ? _mono : 0) |
+            (r.small ? _small : 0) |
+            (r.href != null ? _hasHref : 0),
+      );
+      w.string(r.text);
+      if (r.href != null) w.string(r.href!);
+    }
+  }
+
+  static List<Inline> _readRuns(_Reader r) {
+    final int n = r.count();
+    final List<Inline> runs = <Inline>[];
+    for (int i = 0; i < n; i++) {
+      final int f = r.byte();
+      final String text = r.string();
+      final String? href = f & _hasHref != 0 ? r.string() : null;
+      runs.add(
+        Inline(
+          text,
+          bold: f & _bold != 0,
+          italic: f & _italic != 0,
+          mono: f & _mono != 0,
+          href: href,
+          small: f & _small != 0,
+        ),
+      );
+    }
+    return runs;
+  }
+
   static void _writeBlock(_Writer w, Block b) {
     w.uint(b.kind.index);
     w.sint(b.level);
@@ -81,21 +117,11 @@ abstract final class ReadingDocumentCodec {
         (b.source != null ? _hasSource : 0) |
         (b.anchor != null ? _hasAnchor : 0);
     w.byte(flags);
+    w.byte((b.breakBefore ? 1 : 0) | (b.contents ? 2 : 0));
     if (b.ordinal != null) w.sint(b.ordinal!);
     if (b.image != null) w.string(b.image!);
     if (b.anchor != null) w.string(b.anchor!);
-    w.uint(b.runs.length);
-    for (final Inline r in b.runs) {
-      w.byte(
-        (r.bold ? _bold : 0) |
-            (r.italic ? _italic : 0) |
-            (r.mono ? _mono : 0) |
-            (r.small ? _small : 0) |
-            (r.href != null ? _hasHref : 0),
-      );
-      w.string(r.text);
-      if (r.href != null) w.string(r.href!);
-    }
+    _writeRuns(w, b.runs);
     final List<List<String>>? rows = b.rows;
     if (rows != null) {
       w.uint(rows.length);
@@ -104,6 +130,21 @@ abstract final class ReadingDocumentCodec {
         for (final String cell in row) {
           w.string(cell);
         }
+      }
+      // Table extras: per-cell inline runs (1) and column alignments (2).
+      final List<List<List<Inline>>>? cells = b.cells;
+      final List<int>? aligns = b.aligns;
+      w.byte((cells != null ? 1 : 0) | (aligns != null ? 2 : 0));
+      if (cells != null) {
+        for (final List<List<Inline>> row in cells) {
+          for (final List<Inline> cell in row) {
+            _writeRuns(w, cell);
+          }
+        }
+      }
+      if (aligns != null) {
+        w.uint(aligns.length);
+        aligns.forEach(w.byte);
       }
     }
     final SourceRef? s = b.source;
@@ -187,33 +228,30 @@ abstract final class ReadingDocumentCodec {
     if (kindIndex >= BlockKind.values.length) throw const FormatException('block kind');
     final int level = r.sint();
     final int flags = r.byte();
+    final int marks = r.byte();
     final int? ordinal = flags & _hasOrdinal != 0 ? r.sint() : null;
     final String? image = flags & _hasImage != 0 ? r.string() : null;
     final String? anchor = flags & _hasAnchor != 0 ? r.string() : null;
-    final int runCount = r.count();
-    final List<Inline> runs = <Inline>[];
-    for (int i = 0; i < runCount; i++) {
-      final int f = r.byte();
-      final String text = r.string();
-      final String? href = f & _hasHref != 0 ? r.string() : null;
-      runs.add(
-        Inline(
-          text,
-          bold: f & _bold != 0,
-          italic: f & _italic != 0,
-          mono: f & _mono != 0,
-          href: href,
-          small: f & _small != 0,
-        ),
-      );
-    }
+    final List<Inline> runs = _readRuns(r);
     List<List<String>>? rows;
+    List<List<List<Inline>>>? cellRuns;
+    List<int>? aligns;
     if (flags & _hasRows != 0) {
       rows = <List<String>>[];
       final int rowCount = r.count();
       for (int i = 0; i < rowCount; i++) {
         final int cells = r.count();
         rows.add(<String>[for (int c = 0; c < cells; c++) r.string()]);
+      }
+      final int extra = r.byte();
+      if (extra & 1 != 0) {
+        cellRuns = <List<List<Inline>>>[
+          for (final List<String> row in rows) <List<Inline>>[for (int c = 0; c < row.length; c++) _readRuns(r)],
+        ];
+      }
+      if (extra & 2 != 0) {
+        final int n = r.count();
+        aligns = <int>[for (int i = 0; i < n; i++) r.byte()];
       }
     }
     SourceRef? source;
@@ -241,8 +279,12 @@ abstract final class ReadingDocumentCodec {
       checked: flags & _hasChecked != 0 ? flags & _checkedValue != 0 : null,
       image: image,
       rows: rows,
+      cells: cellRuns,
+      aligns: aligns,
       source: source,
       anchor: anchor,
+      breakBefore: marks & 1 != 0,
+      contents: marks & 2 != 0,
     );
   }
 }

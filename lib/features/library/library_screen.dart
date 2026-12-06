@@ -818,13 +818,14 @@ Future<void> showBookSheet(BuildContext context, WidgetRef ref, BookItem book) {
             title: book.title,
             author: book.author,
             facts: <(String, String)>[
-              ('Location', '${book.path} › ${book.entry.name}'),
+              ('Location', ''),
               ('Size', '${Files.size(book.entry.size)} · ${Formats.labelOf(book.entry.name)}'),
               if (book.entry.units != null) (book.format == Formats.pdf ? 'Pages' : 'Chapters', '${book.entry.units}'),
               ('Progress', state),
               ('Modified', Files.when(book.entry.modified)),
             ],
             highlights: 0,
+            ref: book.ref,
             onExport: null,
           );
         }),

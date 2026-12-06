@@ -126,3 +126,34 @@ The boards are replaced where the owner asked for Kuber's behaviour (`specs/app-
 - Line spacing and Align are selected in the accent, as every single choice.
 - A recent file that can't be opened has three states (board 4 had one): not allowed in its folder, open it again from
   the app that sent it, and not there anymore.
+
+## Reading fix pass (December 2026)
+
+- Reader mode's bottom bar (owner, 6 Dec 2026): with pages (a PDF in Reader mode, slides) the line over the scrubber
+  reads "Page 201 of 276 · 72%" (tap for Go to) and "Chapter 55" on the right; "P." and "Ch." only when the long
+  forms don't fit. Formats
+  without pages keep "Chapter 55 of 74" and the percent. Less padding above the line and none below the icons.
+  The percent counts pages, as Page view does. A screen's page is the first PDF page that starts on it.
+- "Go to" (page or percent) is the app's bottom sheet, shared by the reader and PDF Page view.
+- The "Go back to page N" button points the way back: arrow on the left for an earlier page, after the label for a
+  later one. The search bar fades and slides in and out.
+- Reading settings (owner, 6 Dec 2026): every group has a title (Page, Screen, Text; the PDF sheet: Scrolling, Screen,
+  Pages). Page is first: a Layout row (Paged or Continuous, opens a choice sheet) and Page turn, which stays in
+  Continuous but dimmed, reading "Only in Paged mode". Screen holds Brightness, Keep screen on and Lock rotation.
+  Settings › Reader shares the list.
+- Search (owner, 6 Dec 2026), reader and PDF Page view: the header is the field alone, full width, neutral outline,
+  no count, one x at the right (clears, then closes). Previous and next are two round buttons floating under the
+  header on the right while there are hits. The summary ("1 of 500+ results", "No results") sits just above the
+  keyboard; with the keyboard closed the hit list opens under it, scrolled to the hit nearest the place.
+
+## Reader chrome (owner, 6 Dec 2026)
+Viewer bars use the same round icon buttons as Back and overflow elsewhere: `AppIconButton` standard discs (40 dp disc, 48 dp target) on `surface` with the 1px outline, all colours from `context.colors`; a toggled state (bookmark set, crop on) is `active` (tonal). Search left the Reader and PDF top bars: it is the first entry of the overflow ("Search in book" / "Search in PDF"). The search results sheet chevron points up when collapsed and down when open.
+- Viewer position (owner, 6 Dec 2026): every viewer's header holds only back, title, mode toggle and actions; where
+  you are lives in the footer's shared label row above the scrubber (PDF Page view, comics, docx, slides, a folder of
+  images), with the same gap from the labels to the track as from the track to the buttons. Search opens from the
+  overflow in every viewer that has it and uses the same header, buttons and results sheet.
+- Sliders (owner, 6 Dec 2026): every slider (page scrubber, brightness, text size, auto page turn) is `AppSlider`,
+  Material 3 2024 after Kuber: a `primary` track over `primaryContainer` and a bar thumb with a gap each side. The
+  track is 6 dp at rest and grows to 14 dp (thumb 28 to 44 dp) while pressed, on a `Motion` spring (`SliderSpec`).
+- Footer line (owner, 6 Dec 2026): the page label's tap target is 32 dp tall, not 48: a 48 dp box left a blank band
+  over the text. It is as wide as the label, and Go to is also in the overflow.

@@ -301,6 +301,9 @@ abstract final class Platform {
 
   static Future<void> releaseFolder(String uri) => _call<bool>('releaseFolder', <String, Object?>{'uri': uri});
 
+  /// Releases a file's persisted read grant (Kotlin refuses folder trees).
+  static Future<void> releaseFile(String uri) => _call<bool>('releaseFile', <String, Object?>{'uri': uri});
+
   static Future<List<String>> persistedFolders() async =>
       (await _call<List<Object?>>('persistedFolders'))?.cast<String>() ?? const <String>[];
 
@@ -485,6 +488,9 @@ abstract final class Platform {
       _call<bool>('email', <String, Object?>{'to': to, 'subject': subject});
 
   static Future<void> keepScreenOn({required bool on}) => _call<void>('keepScreenOn', <String, Object?>{'on': on});
+
+  /// Locks the screen to its current orientation, or releases it.
+  static Future<void> lockRotation(bool on) => _call<void>('lockRotation', <String, Object?>{'on': on});
 
   /// 0..1, or null to hand brightness back to the system.
   static Future<void> setBrightness(double? value) =>

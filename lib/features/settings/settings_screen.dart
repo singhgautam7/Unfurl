@@ -10,7 +10,6 @@ import '../../core/providers.dart';
 import '../../core/router/router.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/palette.dart';
-import '../../core/theme/reading_theme.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/theme/typography.dart';
 import '../../design_system/app_header.dart';
@@ -267,151 +266,19 @@ class SettingsScreen extends ConsumerWidget {
         ],
       ) ??
       false;
-
-  static Future<void> pickFont(BuildContext context, WidgetRef ref) =>
-      showReaderSheet<void>(context, (BuildContext ctx) {
-        final UnfurlColors c = ctx.colors;
-        return Consumer(
-          builder: (BuildContext ctx, WidgetRef ref, _) {
-            final ReadingPrefs p = ref.watch(readingPrefsProvider);
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.only(bottom: Space.md),
-                  child: Text('Font', style: UnfurlType.sheetTitle.copyWith(color: c.onSurface)),
-                ),
-                for (final ReaderFont f in ReaderFont.values)
-                  Semantics(
-                    button: true,
-                    selected: f == p.font,
-                    child: PressableRow(
-                      borderRadius: Radii.thumbR,
-                      onTap: () {
-                        ref.read(readingPrefsProvider.notifier).update((ReadingPrefs x) => x.copyWith(font: f));
-                        Navigator.of(ctx).pop();
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 10),
-                        child: Row(
-                          children: <Widget>[
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    f.family,
-                                    style: TextStyle(fontFamily: f.family, fontSize: 18, color: c.onSurface),
-                                  ),
-                                  Text(f.note, style: UnfurlType.bodySmall.copyWith(color: c.onSurfaceVariant)),
-                                ],
-                              ),
-                            ),
-                            AppIcon(AppIcons.check, color: f == p.font ? c.primary : Colors.transparent),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            );
-          },
-        );
-      });
 }
 
 /// Settings › Reader: every Reading settings control, as the defaults each
 /// book opens with (the sheet in a book changes the same values).
-class ReaderSettingsScreen extends ConsumerWidget {
+class ReaderSettingsScreen extends StatelessWidget {
   const ReaderSettingsScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final UnfurlColors c = context.colors;
-    final ReadingPrefs p = ref.watch(readingPrefsProvider);
-    final ReadingPrefsController ctl = ref.read(readingPrefsProvider.notifier);
-    final ReadingThemeId current = p.themeFor(darkChrome: c.isDark, amoledChrome: c.tone == Tone.amoled);
-    return AppScaffold(
-      title: 'Reader',
-      onBack: () => context.pop(),
-      children: <Widget>[
-        ListContainer(
-          children: <Widget>[
-            // Seven swatches stacked under the label (v2 · V2-02).
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Space.lg, vertical: 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 10,
-                children: <Widget>[
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
-                    children: <Widget>[
-                      Expanded(
-                        child: Text('Reader colours', style: UnfurlType.titleMedium.copyWith(color: c.onSurface)),
-                      ),
-                      Text(
-                        p.theme == null ? 'Auto' : ReadingTheme.names[current.index],
-                        style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
-                      ),
-                    ],
-                  ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: <Widget>[
-                      for (final ReadingThemeId id in ReadingThemeId.values)
-                        ThemeSwatch(
-                          theme: ReadingTheme.of(ThemeFamily.saffron, id),
-                          selected: id == current,
-                          letters: false,
-                          size: 30,
-                          semantic: '${ReadingTheme.names[id.index]} page',
-                          onTap: () => ctl.update((ReadingPrefs x) => x.copyWith(theme: id)),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            ListRow(
-              icon: AppIcons.textFields,
-              label: 'Font',
-              subtitle: p.font.label,
-              onTap: () => SettingsScreen.pickFont(context, ref),
-            ),
-            const _ControlRow(
-              label: 'Text size',
-              child: SizedBox(width: 168, child: TextSizeControl()),
-            ),
-            const _ControlRow(label: 'Line spacing', child: LineSpacingControl()),
-            const _ControlRow(label: 'Margins', stacked: true, child: MarginsControl()),
-            const _ControlRow(label: 'Align', child: AlignControl()),
-            const _ControlRow(label: 'Layout', stacked: true, child: LayoutControl()),
-            ShowHide(
-              visible: p.layout == ReaderLayout.paged,
-              child: const _ControlRow(label: 'Page turn', stacked: true, child: PageTurnControl()),
-            ),
-            ListRow(
-              icon: AppIcons.wrapText,
-              label: 'Hyphenation',
-              subtitle: 'Break long words at line ends',
-              switchValue: p.hyphenate,
-              onChanged: (bool v) => ctl.update((ReadingPrefs x) => x.copyWith(hyphenate: v)),
-            ),
-            const BrightnessRow(labelled: true, live: false, inset: Space.lg),
-            ListRow(
-              icon: AppIcons.brightness,
-              label: 'Keep screen on',
-              subtitle: 'The screen stays lit while you read',
-              switchValue: p.keepScreenOn,
-              onChanged: (bool v) => ctl.update((ReadingPrefs x) => x.copyWith(keepScreenOn: v)),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
+  Widget build(BuildContext context) => AppScaffold(
+    title: 'Reader',
+    onBack: () => context.pop(),
+    children: const <Widget>[ReadingSettingsList(live: false)],
+  );
 }
 
 /// Settings › Controls (board 6, V6): volume buttons. They turn pages in
@@ -458,32 +325,6 @@ class ControlsScreen extends ConsumerWidget {
           ),
         ),
       ],
-    );
-  }
-}
-
-/// A Reader setting: its name, and the same control the Reading settings
-/// sheet shows, beside it or ([stacked]) under it.
-class _ControlRow extends StatelessWidget {
-  const _ControlRow({required this.label, required this.child, this.stacked = false});
-
-  final String label;
-  final Widget child;
-  final bool stacked;
-
-  @override
-  Widget build(BuildContext context) {
-    final Widget title = Text(label, style: UnfurlType.titleMedium.copyWith(color: context.colors.onSurface));
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: Space.lg, vertical: stacked ? 14 : Space.sm),
-      child: stacked
-          ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, spacing: 10, children: <Widget>[title, child])
-          : Row(
-              children: <Widget>[
-                Expanded(child: title),
-                child,
-              ],
-            ),
     );
   }
 }

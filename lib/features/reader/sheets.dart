@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/db/database.dart';
+import '../../core/library/access.dart';
+import '../../core/providers.dart';
 import '../../core/motion/kit.dart';
 import '../../core/platform/platform.dart';
 import '../../core/theme/app_theme.dart';
@@ -13,6 +15,7 @@ import '../../core/theme/palette.dart';
 import '../../core/theme/reading_theme.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/theme/typography.dart';
+import '../../design_system/app_slider.dart';
 import '../../design_system/search_field.dart';
 import '../../design_system/app_icon.dart';
 import '../../design_system/buttons.dart';
@@ -131,16 +134,14 @@ Future<T?> showReaderSheet<T>(
 
 // ------------------------------------------------------------ reading settings
 
-/// Reading settings (R7): opens at about half height over the live page,
-/// which re-renders on every change. [pdf] swaps typography for layout,
-/// crop and recolour ("Page settings").
+/// Reading settings: opens at about half height over the live page, which
+/// re-renders on every change. [pdf] shows the Page view's settings instead
+/// ("Page settings"). Rows open their own choice sheets, as Settings does.
 Future<void> showReadingSettings(BuildContext context, {bool pdf = false}) => pushHeldSheet<void>(
   context: context,
   barrierColor: Colors.transparent,
-  // Opens at the board's 540 (Theme to Margins; Page settings 500), over a
-  // page that re-renders live; dragged up it shows every group.
   builder: (BuildContext ctx) => DraggableScrollableSheet(
-    initialChildSize: math.min(0.94, (pdf ? 500 : 540) / MediaQuery.sizeOf(ctx).height),
+    initialChildSize: math.min(0.94, (pdf ? 560 : 600) / MediaQuery.sizeOf(ctx).height),
     minChildSize: 0.3,
     maxChildSize: 0.94,
     expand: false,
@@ -152,34 +153,678 @@ Future<void> showReadingSettings(BuildContext context, {bool pdf = false}) => pu
   ),
 );
 
-class _ThemeSwatches extends ConsumerWidget {
-  const _ThemeSwatches();
+class _ReadingSettings extends ConsumerWidget {
+  const _ReadingSettings();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: Space.lg,
+    children: <Widget>[
+      const ReadingSettingsList(),
+      AppButton(
+        label: 'Reset to defaults',
+        icon: AppIcons.history,
+        type: AppButtonType.secondary,
+        height: IconSpec.tapTarget,
+        onPressed: ref.read(readingPrefsProvider.notifier).reset,
+      ),
+      const SizedBox(height: Space.sm),
+    ],
+  );
+}
+
+/// The reading settings, one implementation for the reader's sheet and
+/// Settings › Reader: brightness first, then the page, then the text. Each
+/// value row opens a choice sheet; a choice applies at once, live behind it.
+class ReadingSettingsList extends StatelessWidget {
+  const ReadingSettingsList({this.live = true, super.key});
+
+  /// In the reader the screen follows the brightness slider; in Settings it
+  /// only sets the default the reader applies.
+  final bool live;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: Space.sm,
+    children: <Widget>[
+      const SectionHeader(label: 'Page'),
+      const ListContainer(children: <Widget>[_LayoutRow(), _PageTurnRow()]),
+      const SizedBox(height: Space.sm),
+      const SectionHeader(label: 'Screen'),
+      ListContainer(
+        children: <Widget>[
+          BrightnessRow(live: live),
+          const KeepScreenOnRow(),
+          const LockRotationRow(),
+        ],
+      ),
+      const SizedBox(height: Space.sm),
+      const SectionHeader(label: 'Text'),
+      const ListContainer(
+        children: <Widget>[
+          ReaderColoursRow(),
+          _PrefRow<ReaderFont>(
+            icon: AppIcons.textFields,
+            label: 'Font',
+            select: _font,
+            describe: _fontName,
+            open: showFontSheet,
+          ),
+          _PrefRow<double>(
+            icon: AppIcons.formatSize,
+            label: 'Text size',
+            select: _size,
+            describe: _sizeName,
+            open: showTextSizeSheet,
+          ),
+          _PrefRow<double>(
+            icon: AppIcons.densityMedium,
+            label: 'Line spacing',
+            select: _lineHeight,
+            describe: _lineHeightName,
+            open: _lineSpacingSheet,
+          ),
+          _PrefRow<double>(
+            icon: AppIcons.fitWidth,
+            label: 'Margins',
+            select: _margin,
+            describe: _marginName,
+            open: _marginsSheet,
+          ),
+          _PrefRow<bool>(
+            icon: AppIcons.alignJustify,
+            label: 'Alignment',
+            select: _justify,
+            describe: _justifyName,
+            open: _alignSheet,
+          ),
+          _HyphenationRow(),
+        ],
+      ),
+    ],
+  );
+}
+
+ReaderFont _font(ReadingPrefs p) => p.font;
+String _fontName(ReaderFont f) => f.label;
+double _size(ReadingPrefs p) => p.size;
+String _sizeName(double s) => '${s.round()} pt';
+double _lineHeight(ReadingPrefs p) => p.lineHeight;
+double _margin(ReadingPrefs p) => p.margin;
+bool _justify(ReadingPrefs p) => p.justify;
+String _justifyName(bool j) => j ? 'Justified' : 'Left aligned';
+
+const List<(double, String, IconData)> _lineHeights = <(double, String, IconData)>[
+  (1.3, 'Tight', AppIcons.densitySmall),
+  (1.6, 'Medium', AppIcons.densityMedium),
+  (1.8, 'Loose', AppIcons.densityLarge),
+];
+const List<(double, String)> _margins = <(double, String)>[(16, 'Narrow'), (24, 'Medium'), (36, 'Wide')];
+
+String _lineHeightName(double v) =>
+    _lineHeights.firstWhere(((double, String, IconData) e) => e.$1 == v, orElse: () => _lineHeights[1]).$2;
+String _marginName(double v) => _margins.firstWhere(((double, String) e) => e.$1 == v, orElse: () => _margins[1]).$2;
+
+/// A settings row that shows one reading pref's value and opens its sheet.
+/// It watches only that field.
+class _PrefRow<T> extends ConsumerWidget {
+  const _PrefRow({
+    required this.icon,
+    required this.label,
+    required this.select,
+    required this.describe,
+    required this.open,
+  });
+
+  final IconData icon;
+  final String label;
+  final T Function(ReadingPrefs) select;
+  final String Function(T) describe;
+  final Future<void> Function(BuildContext) open;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => ListRow(
+    icon: icon,
+    label: label,
+    subtitle: describe(ref.watch(readingPrefsProvider.select(select))),
+    onTap: () => open(context),
+  );
+}
+
+class ReaderColoursRow extends ConsumerWidget {
+  const ReaderColoursRow({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final UnfurlColors c = context.colors;
-    final ReadingThemeId current = ref.watch(
+    final (ReadingThemeId id, bool auto) = ref.watch(
       readingPrefsProvider.select(
-        (ReadingPrefs p) => p.themeFor(darkChrome: c.isDark, amoledChrome: c.tone == Tone.amoled),
+        (ReadingPrefs p) => (p.themeFor(darkChrome: c.isDark, amoledChrome: c.tone == Tone.amoled), p.theme == null),
       ),
     );
-    // Seven presets (v2 · V2-02) run off the right edge; the cut-off sixth
-    // swatch says there are more. The ring draws in the 4dp margin.
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      clipBehavior: Clip.none,
-      child: Row(
-        spacing: Space.md - 8,
-        children: <Widget>[
-          for (final ReadingThemeId id in ReadingThemeId.values)
-            ThemeSwatch(
-              theme: ReadingTheme.of(ThemeFamily.saffron, id),
-              selected: id == current,
-              label: ReadingTheme.names[id.index],
-              semantic: '${ReadingTheme.names[id.index]} page',
-              size: 52,
-              onTap: () => ref.read(readingPrefsProvider.notifier).update((ReadingPrefs x) => x.copyWith(theme: id)),
+    final String name = ReadingTheme.names[id.index];
+    return ListRow(
+      icon: AppIcons.palette,
+      label: 'Reader colours',
+      subtitle: auto ? '$name, follows the app' : name,
+      onTap: () => showReaderColoursSheet(context),
+    );
+  }
+}
+
+class KeepScreenOnRow extends ConsumerWidget {
+  const KeepScreenOnRow({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => ListRow(
+    icon: AppIcons.smartphone,
+    label: 'Keep screen on',
+    subtitle: 'The screen stays lit while you read',
+    switchValue: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.keepScreenOn)),
+    onChanged: (bool v) => _set(ref, (ReadingPrefs x) => x.copyWith(keepScreenOn: v)),
+  );
+}
+
+class LockRotationRow extends ConsumerWidget {
+  const LockRotationRow({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => ListRow(
+    icon: AppIcons.screenLockRotation,
+    label: 'Lock rotation',
+    subtitle: 'The page stays as it is when you turn the phone',
+    switchValue: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.lockRotation)),
+    onChanged: (bool v) => _set(ref, (ReadingPrefs x) => x.copyWith(lockRotation: v)),
+  );
+}
+
+class _HyphenationRow extends ConsumerWidget {
+  const _HyphenationRow();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => ListRow(
+    icon: AppIcons.wrapText,
+    label: 'Hyphenation',
+    subtitle: 'Break long words at line ends',
+    switchValue: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.hyphenate)),
+    onChanged: (bool v) => _set(ref, (ReadingPrefs x) => x.copyWith(hyphenate: v)),
+  );
+}
+
+class _LayoutRow extends StatelessWidget {
+  const _LayoutRow();
+
+  @override
+  Widget build(BuildContext context) => _PrefRow<ReaderLayout>(
+    icon: AppIcons.swapHoriz,
+    label: 'Layout',
+    select: (ReadingPrefs p) => p.layout,
+    describe: _layoutName,
+    open: _layoutSheet,
+  );
+}
+
+String _layoutName(ReaderLayout l) => l == ReaderLayout.paged ? 'Paged' : 'Continuous';
+
+/// Page turn only means something in Paged mode: in Continuous the row stays,
+/// dimmed and inert, and says why.
+class _PageTurnRow extends ConsumerWidget {
+  const _PageTurnRow();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final bool paged = ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.layout == ReaderLayout.paged));
+    return AnimatedOpacity(
+      opacity: paged ? 1 : Opacities.disabled,
+      duration: Motion.of(context, Motion.fast),
+      child: ListRow(
+        icon: AppIcons.menuBook,
+        label: 'Page turn',
+        subtitle: paged
+            ? ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.pageTurn)).label
+            : 'Only in Paged mode',
+        onTap: paged ? () => _pageTurnSheet(context) : null,
+      ),
+    );
+  }
+}
+
+class _PageSettings extends ConsumerWidget {
+  const _PageSettings();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final p = ref.watch(
+      readingPrefsProvider.select(
+        (ReadingPrefs p) => (pdfLayout: p.pdfLayout, pdfCrop: p.pdfCrop, pdfRecolour: p.pdfRecolour),
+      ),
+    );
+    final UnfurlColors c = context.colors;
+    void set(ReadingPrefs Function(ReadingPrefs) f) => ref.read(readingPrefsProvider.notifier).update(f);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: Space.sm,
+      children: <Widget>[
+        const SectionHeader(label: 'Scrolling'),
+        SegmentedToggle<PdfLayout>(
+          options: const <(PdfLayout, String, IconData?)>[
+            (PdfLayout.continuous, 'Continuous', AppIcons.swapVert),
+            (PdfLayout.paged, 'Paged', AppIcons.swapHoriz),
+          ],
+          selected: p.pdfLayout,
+          onChanged: (PdfLayout v) => set((ReadingPrefs x) => x.copyWith(pdfLayout: v)),
+        ),
+        const SizedBox(height: Space.sm),
+        const SectionHeader(label: 'Screen'),
+        const ListContainer(children: <Widget>[BrightnessRow(), KeepScreenOnRow(), LockRotationRow()]),
+        const SizedBox(height: Space.sm),
+        const SectionHeader(label: 'Pages'),
+        ListContainer(
+          children: <Widget>[
+            ListRow(
+              icon: AppIcons.crop,
+              label: 'Crop margins',
+              subtitle: 'Trim the white edges of each page',
+              switchValue: p.pdfCrop,
+              onChanged: (bool v) => set((ReadingPrefs x) => x.copyWith(pdfCrop: v)),
             ),
+            // Reader colours only matter while pages are recoloured: they
+            // open under the switch, in the same card.
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                ListRow(
+                  icon: AppIcons.darkMode,
+                  label: 'Recolour pages',
+                  subtitle: 'Pages take the reader colours; photos keep theirs',
+                  switchValue: p.pdfRecolour,
+                  onChanged: (bool v) => set((ReadingPrefs x) => x.copyWith(pdfRecolour: v)),
+                ),
+                ShowHide(
+                  visible: p.pdfRecolour,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Divider(color: c.divider),
+                      const ReaderColoursRow(),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: Space.sm),
+      ],
+    );
+  }
+}
+
+// ------------------------------------------------- shared reading controls
+
+void _set(WidgetRef ref, ReadingPrefs Function(ReadingPrefs) f) => ref.read(readingPrefsProvider.notifier).update(f);
+
+/// A choice sheet (Kuber's radio sheet): one row per option, the picked one
+/// filled. A choice applies at once and the sheet stays open to compare.
+Future<void> _choiceSheet<T>(
+  BuildContext context, {
+  required String title,
+  required List<(T, String)> options,
+  required T Function(ReadingPrefs) select,
+  required ReadingPrefs Function(ReadingPrefs, T) apply,
+  String? description,
+  Widget Function(T value)? leading,
+  String? Function(T value)? note,
+  TextStyle Function(T value)? style,
+}) => showAppBottomSheet<void>(
+  context: context,
+  title: title,
+  description: description,
+  builder: (BuildContext ctx) => Consumer(
+    builder: (BuildContext ctx, WidgetRef ref, _) {
+      final T current = ref.watch(readingPrefsProvider.select(select));
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        spacing: Space.xs,
+        children: <Widget>[
+          for (final (T value, String label) in options)
+            ChoiceRow(
+              label: label,
+              note: note?.call(value),
+              style: style?.call(value),
+              leading: leading?.call(value),
+              selected: value == current,
+              onTap: () {
+                Haptics.tick();
+                _set(ref, (ReadingPrefs x) => apply(x, value));
+              },
+            ),
+        ],
+      );
+    },
+  ),
+);
+
+Future<void> showReaderColoursSheet(BuildContext context) {
+  final UnfurlColors c = context.colors;
+  return _choiceSheet<ReadingThemeId>(
+    context,
+    title: 'Reader colours',
+    description: 'The page behind your text. Photos keep their own colours.',
+    options: <(ReadingThemeId, String)>[
+      for (final ReadingThemeId id in ReadingThemeId.values) (id, ReadingTheme.names[id.index]),
+    ],
+    select: (ReadingPrefs p) => p.themeFor(darkChrome: c.isDark, amoledChrome: c.tone == Tone.amoled),
+    apply: (ReadingPrefs x, ReadingThemeId id) => x.copyWith(theme: id),
+    leading: (ReadingThemeId id) => IgnorePointer(
+      child: ExcludeSemantics(
+        child: ThemeSwatch(
+          theme: ReadingTheme.of(ThemeFamily.saffron, id),
+          selected: false,
+          semantic: ReadingTheme.names[id.index],
+          size: 36,
+          onTap: () {},
+        ),
+      ),
+    ),
+  );
+}
+
+/// Each font named in its own typeface.
+Future<void> showFontSheet(BuildContext context) => _choiceSheet<ReaderFont>(
+  context,
+  title: 'Font',
+  options: <(ReaderFont, String)>[for (final ReaderFont f in ReaderFont.values) (f, f.label)],
+  select: _font,
+  apply: (ReadingPrefs x, ReaderFont f) => x.copyWith(font: f),
+  note: (ReaderFont f) => f.note,
+  style: (ReaderFont f) => TextStyle(fontFamily: f.family, fontSize: f == ReaderFont.openDyslexic ? 16 : 18),
+);
+
+Future<void> _lineSpacingSheet(BuildContext context) => _choiceSheet<double>(
+  context,
+  title: 'Line spacing',
+  options: <(double, String)>[for (final (double v, String l, IconData _) in _lineHeights) (v, l)],
+  select: _lineHeight,
+  apply: (ReadingPrefs x, double v) => x.copyWith(lineHeight: v),
+  leading: (double v) => AppIcon(
+    _lineHeights.firstWhere(((double, String, IconData) e) => e.$1 == v).$3,
+    size: 22,
+    color: context.colors.icon,
+  ),
+);
+
+Future<void> _marginsSheet(BuildContext context) => _choiceSheet<double>(
+  context,
+  title: 'Margins',
+  description: 'Space at the sides of the page',
+  options: _margins,
+  select: _margin,
+  apply: (ReadingPrefs x, double v) => x.copyWith(margin: v),
+);
+
+Future<void> _alignSheet(BuildContext context) => _choiceSheet<bool>(
+  context,
+  title: 'Alignment',
+  options: const <(bool, String)>[(true, 'Justified'), (false, 'Left aligned')],
+  select: _justify,
+  apply: (ReadingPrefs x, bool v) => x.copyWith(justify: v),
+  note: (bool v) => v ? 'Even edges on both sides' : 'A ragged right edge',
+  leading: (bool v) => AppIcon(v ? AppIcons.alignJustify : AppIcons.alignLeft, size: 22, color: context.colors.icon),
+);
+
+Future<void> _layoutSheet(BuildContext context) => _choiceSheet<ReaderLayout>(
+  context,
+  title: 'Layout',
+  options: <(ReaderLayout, String)>[for (final ReaderLayout l in ReaderLayout.values) (l, _layoutName(l))],
+  select: (ReadingPrefs p) => p.layout,
+  apply: (ReadingPrefs x, ReaderLayout l) => x.copyWith(layout: l),
+  note: (ReaderLayout l) => l == ReaderLayout.paged ? 'Turn the page, one at a time' : 'Scroll through the book',
+  leading: (ReaderLayout l) =>
+      AppIcon(l == ReaderLayout.paged ? AppIcons.swapHoriz : AppIcons.swapVert, size: 22, color: context.colors.icon),
+);
+
+Future<void> _pageTurnSheet(BuildContext context) => _choiceSheet<PageTurn>(
+  context,
+  title: 'Page turn',
+  options: <(PageTurn, String)>[for (final PageTurn t in PageTurn.values) (t, t.label)],
+  select: (ReadingPrefs p) => p.pageTurn,
+  apply: (ReadingPrefs x, PageTurn t) => x.copyWith(pageTurn: t),
+);
+
+/// Text size (Kuber's sheet): a stepped slider over a live preview in the
+/// reading font and colours. Each step applies at once.
+Future<void> showTextSizeSheet(BuildContext context) => showAppBottomSheet<void>(
+  context: context,
+  title: 'Text size',
+  builder: (BuildContext ctx) => const _TextSizeBody(),
+  actions: <Widget>[
+    Builder(
+      builder: (BuildContext ctx) => SizedBox(
+        width: double.infinity,
+        child: AppButton(label: 'Done', onPressed: () => Navigator.of(ctx).pop()),
+      ),
+    ),
+  ],
+);
+
+class _TextSizeBody extends ConsumerWidget {
+  const _TextSizeBody();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final UnfurlColors c = context.colors;
+    final p = ref.watch(
+      readingPrefsProvider.select(
+        (ReadingPrefs p) => (
+          size: p.size,
+          font: p.font,
+          lineHeight: p.lineHeight,
+          theme: p.themeFor(darkChrome: c.isDark, amoledChrome: c.tone == Tone.amoled),
+        ),
+      ),
+    );
+    final ThemeFamily family = ref.watch(settingsProvider.select((AppSettings s) => s.family));
+    final ReadingTheme t = ReadingTheme.of(family, p.theme);
+    const List<double> sizes = ReadingPrefs.sizes;
+    final int at = math.max(0, sizes.indexOf(p.size));
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text('Size', style: UnfurlType.titleMedium.copyWith(color: c.onSurface)),
+            ),
+            RollingNumber(
+              value: p.size.round(),
+              style: UnfurlType.monoLabel.copyWith(color: c.primary).weight(600),
+              format: (int n) => '$n pt',
+            ),
+          ],
+        ),
+        AppSlider(
+          value: at.toDouble(),
+          max: (sizes.length - 1).toDouble(),
+          divisions: sizes.length - 1,
+          label: 'Text size',
+          onChanged: (double v) {
+            final double s = sizes[v.round()];
+            if (s != p.size) _set(ref, (ReadingPrefs x) => x.copyWith(size: s));
+          },
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            Text('A', style: UnfurlType.bodySmall.copyWith(color: c.onSurfaceVariant)),
+            Text('A', style: UnfurlType.title.copyWith(color: c.onSurfaceVariant)),
+          ],
+        ),
+        const SizedBox(height: Space.lg),
+        // The page as it will read: paper, ink and font of the reader.
+        AnimatedContainer(
+          duration: Motion.of(context, Motion.fast),
+          curve: Motion.curveOf(context, Motion.decelerate),
+          padding: const EdgeInsets.all(Space.lg),
+          decoration: BoxDecoration(
+            color: t.paper,
+            borderRadius: Radii.cardR,
+            border: Border.all(color: c.outline),
+          ),
+          child: AnimatedDefaultTextStyle(
+            duration: Motion.of(context, Motion.fast),
+            curve: Motion.curveOf(context, Motion.decelerate),
+            style: TextStyle(fontFamily: p.font.family, fontSize: p.size, height: p.lineHeight, color: t.ink),
+            child: const Text(
+              'It was a bright cold day in April, and the reader settled in for one more chapter.',
+              maxLines: 4,
+              overflow: TextOverflow.fade,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// A choice in a sheet: a radio, the label (in its own style, if given) and
+/// a note; the picked row is filled with the accent container.
+class ChoiceRow extends StatelessWidget {
+  const ChoiceRow({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.note,
+    this.leading,
+    this.style,
+    super.key,
+  });
+
+  final String label;
+  final String? note;
+  final Widget? leading;
+  final TextStyle? style;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final UnfurlColors c = context.colors;
+    final Color fg = selected ? c.onPrimaryContainer : c.onSurface;
+    final Color fg2 = selected ? c.onPrimaryContainer : c.onSurfaceVariant;
+    return Semantics(
+      inMutuallyExclusiveGroup: true,
+      checked: selected,
+      button: true,
+      label: <String>[label, ?note].join(', '),
+      onTap: onTap,
+      excludeSemantics: true,
+      child: AnimatedContainer(
+        duration: Motion.of(context, Motion.fast),
+        curve: Motion.curveOf(context, Motion.decelerate),
+        constraints: const BoxConstraints(minHeight: 56),
+        decoration: BoxDecoration(
+          // Never from transparent: the target at alpha 0.
+          color: selected ? c.primaryContainer : c.primaryContainer.withValues(alpha: 0),
+          borderRadius: Radii.cardR,
+        ),
+        child: PressableRow(
+          borderRadius: Radii.cardR,
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.md, vertical: Space.sm),
+            child: Row(
+              spacing: Space.md,
+              children: <Widget>[
+                AppIcon(
+                  selected ? AppIcons.radioOn : AppIcons.radioOff,
+                  fill: selected,
+                  color: selected ? c.primary : c.iconMuted,
+                ),
+                ?leading,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(label, style: (style ?? UnfurlType.titleMedium).copyWith(color: fg)),
+                      if (note != null) Text(note!, style: UnfurlType.bodySmall.copyWith(color: fg2)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Screen brightness for reading, or the phone's ("Auto"): a titled row with
+/// its value, the Auto toggle, and the slider under the title. One control
+/// for Reading settings, Page settings and Settings › Reader.
+class BrightnessRow extends ConsumerWidget {
+  const BrightnessRow({this.live = true, super.key});
+
+  /// In the reader the screen follows the slider; in Settings it only sets
+  /// the default the reader applies.
+  final bool live;
+
+  static const double _manualDefault = 0.44;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final UnfurlColors c = context.colors;
+    final double? brightness = ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.brightness));
+    final bool auto = brightness == null;
+    final double v = brightness ?? _manualDefault;
+    void setTo(double? x) {
+      ref
+          .read(readingPrefsProvider.notifier)
+          .update((ReadingPrefs s) => x == null ? s.copyWith(clearBrightness: true) : s.copyWith(brightness: x));
+      if (live) unawaited(Platform.setBrightness(x));
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(Space.lg, Space.md, Space.md, Space.xs),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            spacing: Space.lg,
+            children: <Widget>[
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(color: c.surfaceContainerHigh, borderRadius: Radii.boxR),
+                child: Center(child: AppIcon(AppIcons.brightness, size: 20, color: c.icon)),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text('Brightness', style: UnfurlType.titleMedium.copyWith(color: c.onSurface)),
+                    Text(
+                      auto ? 'Follows the phone' : '${(v * 100).round()}%',
+                      style: UnfurlType.bodySmall.copyWith(color: c.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              PillChip(label: 'Auto', toggle: true, selected: auto, onTap: () => setTo(auto ? v : null)),
+            ],
+          ),
+          Padding(
+            // Under the title, as Kuber's slider rows.
+            padding: const EdgeInsets.only(left: 40 + Space.lg - Space.sm),
+            child: AppSlider(value: v, label: 'Brightness', muted: auto, onChanged: setTo),
+          ),
         ],
       ),
     );
@@ -270,627 +915,6 @@ class ThemeSwatch extends StatelessWidget {
   }
 }
 
-class _ReadingSettings extends ConsumerWidget {
-  const _ReadingSettings();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final UnfurlColors c = context.colors;
-    final p = ref.watch(
-      readingPrefsProvider.select((ReadingPrefs p) => (font: p.font, hyphenate: p.hyphenate, layout: p.layout)),
-    );
-    final ReadingPrefsController ctl = ref.read(readingPrefsProvider.notifier);
-    void set(ReadingPrefs Function(ReadingPrefs) f) => ctl.update(f);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: Space.lg,
-      children: <Widget>[
-        const _Group(label: 'Reader colours', child: _ThemeSwatches()),
-        _Group(
-          label: 'Font',
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            clipBehavior: Clip.none,
-            child: Row(
-              spacing: Space.sm,
-              children: <Widget>[
-                for (final ReaderFont f in ReaderFont.values)
-                  Semantics(
-                    button: true,
-                    selected: f == p.font,
-                    label: f.label,
-                    onTap: () => set((ReadingPrefs x) => x.copyWith(font: f)),
-                    excludeSemantics: true,
-                    // 44 to the eye, 48 to the finger.
-                    child: Pressable(
-                      kind: PressKind.chip,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => set((ReadingPrefs x) => x.copyWith(font: f)),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2),
-                          child: _SelectedShape(
-                            selected: f == p.font,
-                            builder: (BuildContext context, BorderRadius radius) => Material(
-                              color: f == p.font ? c.primaryContainer : c.surfaceContainerHigh,
-                              borderRadius: radius,
-                              clipBehavior: Clip.antiAlias,
-                              child: InkWell(
-                                splashFactory: NoSplash.splashFactory,
-                                overlayColor: pressedLayer(c),
-                                onTap: () => set((ReadingPrefs x) => x.copyWith(font: f)),
-                                child: Container(
-                                  height: 44,
-                                  padding: const EdgeInsets.symmetric(horizontal: Space.lg),
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    f.label,
-                                    style: TextStyle(
-                                      fontFamily: f.family,
-                                      fontSize: f == ReaderFont.openDyslexic ? 14 : 15.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: f == p.font ? c.onPrimaryContainer : c.onSurface,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-        const Row(
-          spacing: 10,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: <Widget>[
-            Expanded(
-              child: _Group(label: 'Text size', child: TextSizeControl()),
-            ),
-            _Group(label: 'Line spacing', child: LineSpacingControl()),
-          ],
-        ),
-        const Row(
-          spacing: 10,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: <Widget>[
-            Expanded(
-              child: _Group(label: 'Margins', child: MarginsControl()),
-            ),
-            _Group(label: 'Align', child: AlignControl()),
-          ],
-        ),
-        // Below the sheet's opening height.
-        AfterSlide(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: Space.lg,
-            children: <Widget>[
-              const _Group(label: 'Layout', child: LayoutControl()),
-              _Group(
-                label: 'Page',
-                child: _Card(
-                  children: <Widget>[
-                    _SwitchRow(
-                      label: 'Hyphenation',
-                      value: p.hyphenate,
-                      onChanged: (bool v) => set((ReadingPrefs x) => x.copyWith(hyphenate: v)),
-                    ),
-                    const BrightnessRow(labelled: true),
-                  ],
-                ),
-              ),
-              // Last, so leaving Paged moves nothing above it.
-              ShowHide(
-                visible: p.layout == ReaderLayout.paged,
-                child: const _Group(label: 'Page turn', child: PageTurnControl()),
-              ),
-              AppButton(
-                label: 'Reset to defaults',
-                icon: AppIcons.history,
-                type: AppButtonType.secondary,
-                height: IconSpec.tapTarget,
-                onPressed: ctl.reset,
-              ),
-              const SizedBox(height: Space.sm),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// Picked is a 12 dp squircle, the rest pills (the chips' rule and spring).
-class _SelectedShape extends StatelessWidget {
-  const _SelectedShape({required this.selected, required this.builder});
-
-  final bool selected;
-  final Widget Function(BuildContext context, BorderRadius radius) builder;
-
-  @override
-  Widget build(BuildContext context) {
-    final MotionLevel level = Motion.levelOf(context);
-    return TweenAnimationBuilder<double>(
-      tween: Tween<double>(end: selected ? kSelectedRadius : 22),
-      duration: level == MotionLevel.expressive ? Motion.fastCurve.settle : Duration.zero,
-      curve: Motion.fastCurve.clamped,
-      builder: (BuildContext context, double r, Widget? _) => builder(context, BorderRadius.circular(r)),
-    );
-  }
-}
-
-class _PageSettings extends ConsumerWidget {
-  const _PageSettings();
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final p = ref.watch(
-      readingPrefsProvider.select(
-        (ReadingPrefs p) => (pdfLayout: p.pdfLayout, pdfCrop: p.pdfCrop, pdfRecolour: p.pdfRecolour),
-      ),
-    );
-    void set(ReadingPrefs Function(ReadingPrefs) f) => ref.read(readingPrefsProvider.notifier).update(f);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: Space.lg,
-      children: <Widget>[
-        const _Group(label: 'Reader colours', child: _ThemeSwatches()),
-        const SectionHeader(label: 'Scrolling'),
-        SegmentedToggle<PdfLayout>(
-          options: const <(PdfLayout, String, IconData?)>[
-            (PdfLayout.continuous, 'Continuous', AppIcons.swapVert),
-            (PdfLayout.paged, 'Paged', AppIcons.swapHoriz),
-          ],
-          selected: p.pdfLayout,
-          onChanged: (PdfLayout v) => set((ReadingPrefs x) => x.copyWith(pdfLayout: v)),
-        ),
-        _Card(
-          children: <Widget>[
-            _SwitchRow(
-              label: 'Crop margins',
-              value: p.pdfCrop,
-              onChanged: (bool v) => set((ReadingPrefs x) => x.copyWith(pdfCrop: v)),
-            ),
-            _SwitchRow(
-              label: 'Recolour pages',
-              subtitle: 'Pages take the reader colours; photos keep theirs',
-              value: p.pdfRecolour,
-              onChanged: (bool v) => set((ReadingPrefs x) => x.copyWith(pdfRecolour: v)),
-            ),
-            const BrightnessRow(percent: true),
-          ],
-        ),
-        const SizedBox(height: Space.sm),
-      ],
-    );
-  }
-}
-
-// ------------------------------------------------- shared reading controls
-// One implementation each, used by the Reading settings sheet and by
-// Settings › Reader. Each reads and writes the reading defaults itself.
-
-void _set(WidgetRef ref, ReadingPrefs Function(ReadingPrefs) f) => ref.read(readingPrefsProvider.notifier).update(f);
-
-class TextSizeControl extends ConsumerWidget {
-  const TextSizeControl({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final double size = ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.size));
-    final int at = ReadingPrefs.sizes.indexOf(size);
-    return _Track(
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: <Widget>[
-          _StepButton(
-            label: '−A',
-            size: 14,
-            semantic: 'Smaller text',
-            onTap: at > 0 ? () => _set(ref, (ReadingPrefs x) => x.copyWith(size: ReadingPrefs.sizes[at - 1])) : null,
-          ),
-          AnimatedSwitcher(
-            duration: Motion.of(context, Motion.fast),
-            transitionBuilder: (Widget child, Animation<double> a) => FadeTransition(
-              opacity: a,
-              child: ScaleTransition(scale: Tween<double>(begin: 0.7, end: 1).animate(a), child: child),
-            ),
-            child: Text(
-              '${size.round()}',
-              key: ValueKey<double>(size),
-              style: UnfurlType.monoTabular.copyWith(color: context.colors.onSurface),
-            ),
-          ),
-          _StepButton(
-            label: '+A',
-            size: 18,
-            semantic: 'Larger text',
-            onTap: at < ReadingPrefs.sizes.length - 1
-                ? () => _set(ref, (ReadingPrefs x) => x.copyWith(size: ReadingPrefs.sizes[at + 1]))
-                : null,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class LineSpacingControl extends ConsumerWidget {
-  const LineSpacingControl({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) => _IconSegments<double>(
-    values: ReadingPrefs.lineHeights,
-    icons: const <IconData>[AppIcons.densitySmall, AppIcons.densityMedium, AppIcons.densityLarge],
-    labels: const <String>['Tight lines', 'Medium lines', 'Loose lines'],
-    selected: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.lineHeight)),
-    onChanged: (double v) => _set(ref, (ReadingPrefs x) => x.copyWith(lineHeight: v)),
-  );
-}
-
-class MarginsControl extends ConsumerWidget {
-  const MarginsControl({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) => SegmentedToggle<double>(
-    options: const <(double, String, IconData?)>[(16, 'Narrow', null), (24, 'Medium', null), (36, 'Wide', null)],
-    selected: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.margin)),
-    onChanged: (double v) => _set(ref, (ReadingPrefs x) => x.copyWith(margin: v)),
-  );
-}
-
-class AlignControl extends ConsumerWidget {
-  const AlignControl({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) => _IconSegments<bool>(
-    values: const <bool>[true, false],
-    icons: const <IconData>[AppIcons.alignJustify, AppIcons.alignLeft],
-    labels: const <String>['Justified', 'Left aligned'],
-    selected: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.justify)),
-    onChanged: (bool v) => _set(ref, (ReadingPrefs x) => x.copyWith(justify: v)),
-  );
-}
-
-class PageTurnControl extends ConsumerWidget {
-  const PageTurnControl({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) => SegmentedToggle<PageTurn>(
-    options: <(PageTurn, String, IconData?)>[for (final PageTurn t in PageTurn.values) (t, t.label, null)],
-    selected: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.pageTurn)),
-    onChanged: (PageTurn v) => _set(ref, (ReadingPrefs x) => x.copyWith(pageTurn: v)),
-  );
-}
-
-class LayoutControl extends ConsumerWidget {
-  const LayoutControl({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) => SegmentedToggle<ReaderLayout>(
-    options: const <(ReaderLayout, String, IconData?)>[
-      (ReaderLayout.paged, 'Paged', AppIcons.swapHoriz),
-      (ReaderLayout.scroll, 'Continuous', AppIcons.swapVert),
-    ],
-    selected: ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.layout)),
-    onChanged: (ReaderLayout v) => _set(ref, (ReadingPrefs x) => x.copyWith(layout: v)),
-  );
-}
-
-/// A sheet group under its Mull section header (v2 · V2-01), 8dp apart.
-class _Group extends StatelessWidget {
-  const _Group({required this.label, required this.child});
-
-  final String label;
-  final Widget child;
-
-  @override
-  // A group beside an Expanded one has no width of its own: it takes its
-  // control's. Under a tight width (Expanded, the sheet) this is a no-op.
-  Widget build(BuildContext context) => IntrinsicWidth(
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: Space.sm,
-      children: <Widget>[
-        SectionHeader(label: label),
-        child,
-      ],
-    ),
-  );
-}
-
-class _Track extends StatelessWidget {
-  const _Track({required this.child});
-
-  final Widget child;
-
-  @override
-  // The vertical padding belongs to the controls inside (40 to the eye, 48
-  // to the finger), as in SegmentedToggle.
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: Space.xs),
-    decoration: BoxDecoration(color: context.colors.surfaceContainerHigh, borderRadius: Radii.fullR),
-    child: child,
-  );
-}
-
-/// −A and +A: presses in (0.85, a spring back) under the finger.
-class _StepButton extends StatefulWidget {
-  const _StepButton({required this.label, required this.size, required this.semantic, required this.onTap});
-
-  final String label;
-  final double size;
-  final String semantic;
-  final VoidCallback? onTap;
-
-  @override
-  State<_StepButton> createState() => _StepButtonState();
-}
-
-class _StepButtonState extends State<_StepButton> {
-  @override
-  Widget build(BuildContext context) {
-    final UnfurlColors c = context.colors;
-    return Semantics(
-      button: true,
-      enabled: widget.onTap != null,
-      label: widget.semantic,
-      onTap: widget.onTap,
-      excludeSemantics: true,
-      // A pill that squares up a little while held; the state layer is the
-      // fill, so there is no splash.
-      child: Pressable(
-        kind: PressKind.button,
-        restRadius: 20,
-        enabled: widget.onTap != null,
-        builder: (BuildContext context, double radius, double pressed) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: Space.xs),
-          child: Material(
-            color: c.surface.withValues(alpha: 0),
-            animationDuration: Duration.zero,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius)),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: widget.onTap,
-              overlayColor: pressedLayer(c),
-              splashFactory: NoSplash.splashFactory,
-              child: SizedBox(
-                width: 48,
-                height: 40,
-                child: Center(
-                  child: Text(
-                    widget.label,
-                    style: UnfurlType.titleMedium
-                        .copyWith(fontSize: widget.size, color: widget.onTap == null ? c.onSurfaceMuted : c.icon)
-                        .weight(600),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _IconSegments<T> extends StatelessWidget {
-  const _IconSegments({
-    required this.values,
-    required this.icons,
-    required this.labels,
-    required this.selected,
-    required this.onChanged,
-  });
-
-  final List<T> values;
-  final List<IconData> icons;
-  final List<String> labels;
-  final T selected;
-  final ValueChanged<T> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final UnfurlColors c = context.colors;
-    return _Track(
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          for (int i = 0; i < values.length; i++)
-            Semantics(
-              button: true,
-              selected: values[i] == selected,
-              label: labels[i],
-              onTap: () => onChanged(values[i]),
-              excludeSemantics: true,
-              child: Pressable(
-                kind: PressKind.chip,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => onChanged(values[i]),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: Space.xs),
-                    // Picked is the accent, 12 dp, as every single choice; a
-                    // surface fill with an outline looks disabled.
-                    child: _SelectedShape(
-                      selected: values[i] == selected,
-                      builder: (BuildContext context, BorderRadius radius) => AnimatedContainer(
-                        duration: Motion.of(context, Motion.fast),
-                        width: IconSpec.tapTarget,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          color: values[i] == selected ? c.primary : c.primary.withValues(alpha: 0),
-                          borderRadius: radius,
-                        ),
-                        child: AppIcon(icons[i], size: 20, color: values[i] == selected ? c.onPrimary : c.iconMuted),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Card extends StatelessWidget {
-  const _Card({required this.children});
-
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    final UnfurlColors c = context.colors;
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
-        borderRadius: Radii.cardR,
-        border: Border.all(color: c.outline),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        children: <Widget>[
-          for (int i = 0; i < children.length; i++) ...<Widget>[if (i > 0) Divider(color: c.divider), children[i]],
-        ],
-      ),
-    );
-  }
-}
-
-class _SwitchRow extends StatelessWidget {
-  const _SwitchRow({required this.label, required this.value, required this.onChanged, this.subtitle});
-
-  final String label;
-  final String? subtitle;
-  final bool value;
-  final ValueChanged<bool> onChanged;
-
-  /// The whole row toggles, once (the kit's switch row).
-  @override
-  Widget build(BuildContext context) =>
-      ListRow(label: label, subtitle: subtitle, switchValue: value, onChanged: onChanged, minHeight: 52);
-}
-
-/// Screen brightness for reading, or the system's ("Auto").
-class BrightnessRow extends ConsumerWidget {
-  const BrightnessRow({this.percent = false, this.labelled = false, this.live = true, this.inset = 14, super.key});
-
-  final bool percent;
-
-  /// In the reader the screen follows the slider; in Settings it only sets
-  /// the default the reader applies.
-  final bool live;
-
-  /// Left padding: 14 in a sheet card, Space.lg in a settings list.
-  final double inset;
-
-  /// Reading settings name the row "Brightness" (v2 · V2-01); Page settings
-  /// keep the icon.
-  final bool labelled;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final UnfurlColors c = context.colors;
-    final double? brightness = ref.watch(readingPrefsProvider.select((ReadingPrefs p) => p.brightness));
-    final double v = brightness ?? 0.44;
-    return SizedBox(
-      height: 52,
-      child: Padding(
-        padding: EdgeInsets.only(left: inset),
-        child: Row(
-          children: <Widget>[
-            if (labelled)
-              Text('Brightness', style: UnfurlType.titleMedium.copyWith(color: c.onSurface))
-            else
-              AppIcon(AppIcons.brightness, size: 20, color: c.icon),
-            Expanded(
-              child: SliderTheme(
-                data: SliderThemeData(
-                  trackHeight: 6,
-                  activeTrackColor: brightness == null ? c.onSurfaceMuted : c.primary,
-                  inactiveTrackColor: c.surfaceContainerHigh,
-                  thumbColor: c.primary,
-                  overlayColor: c.primary.withValues(alpha: 0.12),
-                  thumbShape: const _BarThumb(),
-                ),
-                child: Slider(
-                  value: v,
-                  label: 'Brightness',
-                  onChanged: (double x) {
-                    ref.read(readingPrefsProvider.notifier).update((ReadingPrefs s) => s.copyWith(brightness: x));
-                    if (live) unawaited(Platform.setBrightness(x));
-                  },
-                ),
-              ),
-            ),
-            Semantics(
-              button: true,
-              label: 'Automatic brightness',
-              child: Pressable(
-                kind: PressKind.button,
-                child: InkWell(
-                  onTap: () {
-                    ref
-                        .read(readingPrefsProvider.notifier)
-                        .update((ReadingPrefs s) => s.copyWith(clearBrightness: true));
-                    if (live) unawaited(Platform.setBrightness(null));
-                  },
-                  child: SizedBox(
-                    width: 56,
-                    height: IconSpec.tapTarget,
-                    child: Center(
-                      child: Text(
-                        brightness == null ? 'Auto' : (percent ? '${(v * 100).round()}%' : 'Auto'),
-                        style: UnfurlType.monoLabel.copyWith(color: brightness == null ? c.accent : c.onSurfaceVariant),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// The board's bar thumb: 4x24.
-class _BarThumb extends SliderComponentShape {
-  const _BarThumb();
-
-  @override
-  Size getPreferredSize(bool isEnabled, bool isDiscrete) => const Size(4, 24);
-
-  @override
-  void paint(
-    PaintingContext context,
-    Offset center, {
-    required Animation<double> activationAnimation,
-    required Animation<double> enableAnimation,
-    required bool isDiscrete,
-    required TextPainter labelPainter,
-    required RenderBox parentBox,
-    required SliderThemeData sliderTheme,
-    required TextDirection textDirection,
-    required double value,
-    required double textScaleFactor,
-    required Size sizeWithOverflow,
-  }) {
-    context.canvas.drawRRect(
-      RRect.fromRectAndRadius(Rect.fromCenter(center: center, width: 4, height: 24), const Radius.circular(2)),
-      Paint()..color = sliderTheme.thumbColor!,
-    );
-  }
-}
-
 // ------------------------------------------------------------ contents
 
 /// A row in the Contents tab.
@@ -941,11 +965,16 @@ class ContentsSheet extends StatefulWidget {
 class _ContentsSheetState extends State<ContentsSheet> {
   late int _tab = widget.initialTab;
   late final PageController _pages = PageController(initialPage: widget.initialTab);
+
+  /// Made once, on the first layout, centred on the current chapter: a new controller per build leaked and
+  /// jumped back to the current row on every rebuild.
+  ScrollController? _tocScroll;
   int? _color;
 
   @override
   void dispose() {
     _pages.dispose();
+    _tocScroll?.dispose();
     super.dispose();
   }
 
@@ -991,7 +1020,7 @@ class _ContentsSheetState extends State<ContentsSheet> {
     final int current = widget.toc.indexWhere((TocRow r) => r.current);
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints box) => ListView.builder(
-        controller: ScrollController(
+        controller: _tocScroll ??= ScrollController(
           initialScrollOffset: current < 0 ? 0 : (current * 52 - box.maxHeight / 2 + 26).clamp(0, double.infinity),
         ),
         padding: EdgeInsets.zero,
@@ -1312,6 +1341,77 @@ Future<String?> showNoteSheet(
   });
 }
 
+// ------------------------------------------------------------ go to
+
+/// "Go to": a page 1 to [pages], or, when the format has none, a percent 0 to
+/// 100. Opens on [current], selected so typing replaces it. Returns the
+/// number, or null when dismissed. The reader and the PDF Page view share it.
+Future<int?> showGoToSheet(BuildContext context, {int? pages, int? current, String noun = 'page'}) {
+  final int lo = pages == null ? 0 : 1, hi = pages ?? 100;
+  return showAppBottomSheet<int>(
+    context: context,
+    icon: AppIcons.pinDrop,
+    title: pages == null ? 'Go to' : 'Go to $noun',
+    builder: (BuildContext ctx) => TextControllerScope(
+      initial: current == null ? null : '$current',
+      builder: (BuildContext ctx, TextEditingController text) {
+        String? error;
+        bool selected = false;
+        return StatefulBuilder(
+          builder: (BuildContext ctx, StateSetter set) {
+            final UnfurlColors c = ctx.colors;
+            if (!selected) {
+              selected = true;
+              text.selection = TextSelection(baseOffset: 0, extentOffset: text.text.length);
+            }
+            void go() {
+              final int? v = int.tryParse(text.text.trim());
+              if (v == null || v < lo || v > hi) {
+                set(() => error = pages == null ? 'Pick a number from 0 to 100' : 'Pick a $noun from 1 to $hi');
+                return;
+              }
+              Navigator.of(ctx).pop(v);
+            }
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: Space.lg,
+              children: <Widget>[
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: Space.lg, vertical: Space.md),
+                  decoration: BoxDecoration(
+                    color: c.surface,
+                    borderRadius: Radii.cardR,
+                    border: Border.all(color: error == null ? c.primary : c.danger),
+                  ),
+                  child: TextField(
+                    controller: text,
+                    autofocus: true,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.go,
+                    inputFormatters: <TextInputFormatter>[FilteringTextInputFormatter.digitsOnly],
+                    onChanged: (_) => error != null ? set(() => error = null) : null,
+                    onSubmitted: (_) => go(),
+                    style: UnfurlType.body.copyWith(color: c.onSurface),
+                    decoration: InputDecoration.collapsed(
+                      hintText: pages == null
+                          ? 'Percent, 0 to 100'
+                          : '${noun[0].toUpperCase()}${noun.substring(1)}, 1 to $hi',
+                      hintStyle: UnfurlType.body.copyWith(color: c.onSurfaceVariant),
+                    ),
+                  ),
+                ),
+                if (error != null) Text(error!, style: UnfurlType.body.copyWith(color: c.danger)),
+                AppButton(label: 'Go', onPressed: go),
+              ],
+            );
+          },
+        );
+      },
+    ),
+  );
+}
+
 // ------------------------------------------------------------ book info
 
 /// Book info (R10): the cover, the facts, and Export highlights.
@@ -1323,81 +1423,103 @@ Future<void> showBookInfo(
   required List<(String, String)> facts,
   required int highlights,
   required VoidCallback? onExport,
-}) => showReaderSheet<void>(context, (BuildContext ctx) {
-  final UnfurlColors c = ctx.colors;
-  return Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    spacing: Space.lg,
-    children: <Widget>[
-      Row(
-        spacing: Space.lg,
-        children: <Widget>[
-          cover,
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 4,
-              children: <Widget>[
-                Text(title, style: UnfurlType.sheetTitle.copyWith(color: c.onSurface)),
-                if (author != null)
-                  Text(author, style: UnfurlType.body.copyWith(fontSize: 14, height: 1.4, color: c.onSurfaceVariant)),
-              ],
-            ),
-          ),
-        ],
-      ),
-      Container(
-        decoration: BoxDecoration(
-          color: c.surface,
-          borderRadius: Radii.cardR,
-          border: Border.all(color: c.outline),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Column(
+  DocRef? ref,
+}) async {
+  // The Location row says where the file is, not its name (see locationLabel).
+  if (ref != null) {
+    final Recent? row = await ProviderScope.containerOf(context).read(libraryProvider).recent(ref.uri);
+    final String where = locationLabel(
+      uri: ref.uri,
+      docId: ref.source?.docId ?? row?.docId,
+      authority: ref.source?.authority ?? row?.authority,
+      sender: ref.source?.sender ?? row?.sender,
+    );
+    final bool has = facts.any(((String, String) f) => f.$1 == 'Location');
+    facts = <(String, String)>[
+      for (final (String, String) f in facts) f.$1 == 'Location' ? (f.$1, where) : f,
+      if (!has) ('Location', where),
+    ];
+  }
+  if (!context.mounted) return;
+  return showReaderSheet<void>(context, (BuildContext ctx) {
+    final UnfurlColors c = ctx.colors;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: Space.lg,
+      children: <Widget>[
+        Row(
+          spacing: Space.lg,
           children: <Widget>[
-            for (int i = 0; i < facts.length; i++) ...<Widget>[
-              if (i > 0) Divider(color: c.divider),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: Space.lg, vertical: Space.md),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: Space.md,
-                  children: <Widget>[
-                    SizedBox(
-                      width: 96,
-                      child: Text(facts[i].$1, style: UnfurlType.note.copyWith(height: 1.4, color: c.onSurfaceVariant)),
-                    ),
-                    Expanded(
-                      child: SelectableText(
-                        facts[i].$2,
-                        style: UnfurlType.monoLabel.copyWith(fontSize: 12.5, height: 1.45, color: c.onSurface),
-                      ),
-                    ),
-                  ],
-                ),
+            cover,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 4,
+                children: <Widget>[
+                  Text(title, style: UnfurlType.sheetTitle.copyWith(color: c.onSurface)),
+                  if (author != null)
+                    Text(author, style: UnfurlType.body.copyWith(fontSize: 14, height: 1.4, color: c.onSurfaceVariant)),
+                ],
               ),
-            ],
+            ),
           ],
         ),
-      ),
-      if (onExport != null) ...<Widget>[
-        AppButton(
-          label: 'Export highlights',
-          icon: AppIcons.share,
-          type: AppButtonType.secondary,
-          onPressed: highlights == 0 ? null : onExport,
+        Container(
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: Radii.cardR,
+            border: Border.all(color: c.outline),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            children: <Widget>[
+              for (int i = 0; i < facts.length; i++) ...<Widget>[
+                if (i > 0) Divider(color: c.divider),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: Space.lg, vertical: Space.md),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: Space.md,
+                    children: <Widget>[
+                      SizedBox(
+                        width: 96,
+                        child: Text(
+                          facts[i].$1,
+                          style: UnfurlType.note.copyWith(height: 1.4, color: c.onSurfaceVariant),
+                        ),
+                      ),
+                      Expanded(
+                        child: SelectableText(
+                          facts[i].$2,
+                          style: UnfurlType.monoLabel.copyWith(fontSize: 12.5, height: 1.45, color: c.onSurface),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
-        Text(
-          highlights == 0
-              ? 'No highlights to export yet'
-              : '$highlights ${highlights == 1 ? 'highlight' : 'highlights'} as Markdown, via the share sheet',
-          textAlign: TextAlign.center,
-          style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
-        ),
+        if (onExport != null) ...<Widget>[
+          AppButton(
+            label: 'Export highlights',
+            icon: AppIcons.share,
+            type: AppButtonType.secondary,
+            onPressed: highlights == 0 ? null : onExport,
+          ),
+          Text(
+            highlights == 0
+                ? 'No highlights to export yet'
+                : '$highlights ${highlights == 1 ? 'highlight' : 'highlights'} as Markdown, via the share sheet',
+            textAlign: TextAlign.center,
+            style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
+          ),
+        ],
       ],
-    ],
-  );
-});
+    );
+  });
+}
 
 // ------------------------------------------------------------ voice
 

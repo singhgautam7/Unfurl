@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io' show ZLibCodec;
+import 'dart:typed_data' show BytesBuilder;
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:archive/archive.dart' show getCrc32;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:pdfrx/pdfrx.dart';
@@ -330,7 +333,7 @@ class PageRenderer {
     final Rect? known = _cropBoxes[pageNumber];
     if (known != null) return known;
     final PdfPage page = document.pages[pageNumber - 1];
-    const int w = 240;
+    const int w = 320;
     final int h = (w * page.height / page.width).round();
     final PdfImage? img = await page.render(
       fullWidth: w.toDouble(),
@@ -345,12 +348,14 @@ class PageRenderer {
     return _cropBoxes[pageNumber] = box;
   }
 
-  static Rect _bounds(Uint8List px, int w, int h) {
+  @visibleForTesting
+  static Rect bounds(Uint8List px, int w, int h) {
     int minX = w, minY = h, maxX = -1, maxY = -1;
     for (int y = 0; y < h; y++) {
       for (int x = 0; x < w; x++) {
         final int i = (y * w + x) * 4;
-        if (px[i] < 235 || px[i + 1] < 235 || px[i + 2] < 235) {
+        // Near-white only: a pale image or a light-grey frame (235..249) is content, not margin.
+        if (px[i] < 250 || px[i + 1] < 250 || px[i + 2] < 250) {
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
@@ -359,7 +364,7 @@ class PageRenderer {
       }
     }
     if (maxX < 0) return const Rect.fromLTRB(0, 0, 1, 1);
-    const double pad = 6;
+    const double pad = 8;
     return Rect.fromLTRB(
       math.max(0, (minX - pad) / w),
       math.max(0, (minY - pad) / h),
@@ -387,4 +392,44 @@ class PageRenderer {
 // Top-level, so the isolate's closures carry only pixels, never the renderer.
 Future<Uint8List> _recolourOff(TransferableTypedData t, int w, int h, int paper, int ink) =>
     Isolate.run(() => PageRenderer.recolour(t.materialize().asUint8List(), w, h, paper, ink));
-Future<Rect> _boundsOff(Uint8List px, int w, int h) => Isolate.run(() => PageRenderer._bounds(px, w, h));
+Future<Rect> _boundsOff(Uint8List px, int w, int h) => Isolate.run(() => PageRenderer.bounds(px, w, h));
+
+/// An opaque BGRA buffer (PDFium's, on white) as a PNG: 8-bit RGB, quick deflate. Plain data in and out, so it runs
+/// on an isolate; the engine's own encoder is one thread and was most of the time Reader mode took to prepare.
+Uint8List encodePng(Uint8List bgra, int w, int h) {
+  final Uint8List raw = Uint8List(h * (w * 3 + 1));
+  int o = 0;
+  for (int y = 0; y < h; y++) {
+    raw[o++] = 0;
+    for (int i = y * w * 4, e = i + w * 4; i < e; i += 4) {
+      raw[o++] = bgra[i + 2];
+      raw[o++] = bgra[i + 1];
+      raw[o++] = bgra[i];
+    }
+  }
+  final List<int> idat = ZLibCodec(level: 1).encode(raw);
+  final BytesBuilder out = BytesBuilder(copy: false)..add(const <int>[137, 80, 78, 71, 13, 10, 26, 10]);
+  void chunk(String type, List<int> data) {
+    final Uint8List head = Uint8List(8);
+    ByteData.sublistView(head).setUint32(0, data.length);
+    head.setRange(4, 8, type.codeUnits);
+    out
+      ..add(head)
+      ..add(data);
+    final int crc = getCrc32(data, getCrc32(head.sublist(4)));
+    out.add((ByteData(4)..setUint32(0, crc)).buffer.asUint8List());
+  }
+
+  chunk(
+    'IHDR',
+    (ByteData(13)
+          ..setUint32(0, w)
+          ..setUint32(4, h)
+          ..setUint16(8, 0x0802))
+        .buffer
+        .asUint8List(),
+  );
+  chunk('IDAT', idat);
+  chunk('IEND', const <int>[]);
+  return out.takeBytes();
+}

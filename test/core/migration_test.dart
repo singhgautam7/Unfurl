@@ -54,7 +54,7 @@ void main() {
 
   test('schema 1 to 3: annotations and positions survive; v3 columns and tables work', () async {
     final AppDatabase db = AppDatabase(v1WithData());
-    expect(db.schemaVersion, 5);
+    expect(db.schemaVersion, 6);
     final Annotation a = (await db.select(db.annotations).get()).single;
     expect((a.quote, a.note), ('truth', 'a note'));
     final Document d = (await db.select(db.documents).get()).single;
@@ -137,6 +137,7 @@ void main() {
       await v3.customStatement('ALTER TABLE recents DROP COLUMN $column');
     }
     await v3.customStatement('DROP INDEX recents_fp');
+    await v3.customStatement('DROP INDEX entries_uri');
     await v3.customStatement('PRAGMA user_version = 3');
     await v3.close();
     final AppDatabase db = AppDatabase(NativeDatabase(f));
@@ -185,6 +186,7 @@ void main() {
       await v4.customStatement('ALTER TABLE recents DROP COLUMN $column');
     }
     await v4.customStatement('DROP INDEX recents_fp');
+    await v4.customStatement('DROP INDEX entries_uri');
     await v4.customStatement('PRAGMA user_version = 4');
     await v4.close();
     final AppDatabase db = AppDatabase(NativeDatabase(f));
@@ -194,6 +196,60 @@ void main() {
     expect((await db.select(db.annotations).get()).single.quote, 'kept');
     await (db.update(db.recents)).write(const RecentsCompanion(docId: Value<String?>('primary:Docs/abc.pdf')));
     expect((await db.select(db.recents).get()).single.docId, 'primary:Docs/abc.pdf');
+    await db.close();
+  });
+
+  test('schema 5 to 6: entries get a uri index; documents, annotations and positions survive', () async {
+    final File f = File('${Directory.systemTemp.createTempSync('unfurl').path}/v5.db');
+    final AppDatabase v5 = AppDatabase(NativeDatabase(f));
+    final int folder = await v5
+        .into(v5.folders)
+        .insert(FoldersCompanion.insert(uri: 'content://tree/Books', name: 'Books', addedAt: DateTime(2026)));
+    await v5
+        .into(v5.entries)
+        .insert(
+          EntriesCompanion.insert(
+            folderId: folder,
+            docId: 'd1',
+            uri: 'content://tree/Books/d1',
+            parent: '',
+            name: 'a.epub',
+            ext: 'epub',
+            isDir: false,
+          ),
+        );
+    await v5
+        .into(v5.documents)
+        .insert(
+          DocumentsCompanion.insert(
+            fingerprint: 'fp',
+            uri: 'content://tree/Books/d1',
+            name: 'a.epub',
+            format: 'epub',
+            position: const Value<String?>('{"s":2}'),
+            addedAt: DateTime(2026),
+          ),
+        );
+    await v5
+        .into(v5.annotations)
+        .insert(
+          AnnotationsCompanion.insert(
+            fingerprint: 'fp',
+            kind: 'highlight',
+            locator: '{}',
+            quote: const Value<String>('kept'),
+            createdAt: DateTime(2026),
+          ),
+        );
+    await v5.customStatement('DROP INDEX entries_uri');
+    await v5.customStatement('PRAGMA user_version = 5');
+    await v5.close();
+    final AppDatabase db = AppDatabase(NativeDatabase(f));
+    expect((await db.select(db.entries).get()).single.uri, 'content://tree/Books/d1');
+    expect((await db.select(db.documents).get()).single.position, '{"s":2}');
+    expect((await db.select(db.annotations).get()).single.quote, 'kept');
+    final List<QueryRow> idx = await db.customSelect("SELECT name FROM sqlite_master WHERE type = 'index'").get();
+    expect(idx.map((QueryRow r) => r.read<String>('name')), contains('entries_uri'));
     await db.close();
   });
 }

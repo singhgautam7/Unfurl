@@ -146,6 +146,7 @@ class _Dashboard extends ConsumerWidget {
     );
     final (int, DateTime, String?)? longest = data.longest;
     final int? average = data.averageSessionMs;
+    final List<int> hours = data.hourMinutes;
     final List<Widget> patterns = data.hasPatterns
         ? <Widget>[
             const _Head('Time of day'),
@@ -156,12 +157,13 @@ class _Dashboard extends ConsumerWidget {
                 children: <Widget>[
                   ChartHeader(total: data.peakHours, range: 'last 90 days'),
                   BarChart(
-                    values: data.hourMinutes,
+                    values: hours,
                     labels: <String>[for (int h = 0; h < 24; h++) h % 6 == 0 ? h.toString().padLeft(2, '0') : ''],
                     height: 72,
                     gap: 2,
                     radius: 3,
                     semanticLabel: 'Reading by hour of day. ${data.peakHours}',
+                    tips: <String>[for (int h = 0; h < 24; h++) barTip('${h.toString().padLeft(2, '0')}:00', hours[h])],
                   ),
                 ],
               ),
@@ -224,7 +226,11 @@ class _Dashboard extends ConsumerWidget {
                 labels: const <String>['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'],
                 height: 60,
                 showValues: true,
-                semanticLabel: '$finishedTotal books finished in ${t.year}',
+                semanticLabel: '$finishedTotal ${finishedTotal == 1 ? 'book' : 'books'} finished in ${t.year}',
+                tips: <String>[
+                  for (int m = 0; m < 12; m++)
+                    '${kMonthsLong[m]} ${t.year} · ${finished[m] == 0 ? 'none' : '${finished[m]} ${finished[m] == 1 ? 'book' : 'books'}'} finished',
+                ],
               ),
             ],
           ),
@@ -331,6 +337,7 @@ class _ChartModule extends ConsumerWidget {
                         gap: month ? 2 : 6,
                         radius: month ? 3 : 5,
                         semanticLabel: 'Reading time, ${chart.range}: ${chart.total}',
+                        tips: chart.tips,
                       ),
                       if (chart.caption != null)
                         Text(

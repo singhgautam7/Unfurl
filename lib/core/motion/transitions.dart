@@ -83,6 +83,7 @@ class _UnfurlRoute<T> extends PageRoute<T> {
             );
       return FadeTransition(
         opacity: fade,
+        // The route keeps its page under a GlobalKey, so swapping this wrapper with the motion level keeps state.
         child: reduced
             ? child
             : ScaleTransition(

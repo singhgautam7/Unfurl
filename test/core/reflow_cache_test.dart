@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:unfurl/core/reflow_cache.dart';
+import 'package:unfurl/formats/pdf/pdf_reflow.dart';
 import 'package:unfurl/formats/reading_document.dart';
 
 ReadingDocument _doc(String text) => ReadingDocument(
@@ -120,5 +121,70 @@ void main() {
     await ReflowCache.write('fp', _doc('a'), producer: 'pdf', version: 1);
     expect(old.existsSync(), isFalse);
     expect(fresh.existsSync(), isTrue);
+  });
+
+  test('the entry just written survives a cap smaller than itself', () async {
+    ReflowCache.capOverride = 10;
+    await ReflowCache.write('big', _doc('x' * 500), producer: 'pdf', version: 1);
+    expect((await ReflowCache.read('big', producer: 'pdf', version: 1))?.plainText, 'x' * 500);
+  });
+
+  test('a reflowed PDF (links, a figure, an outline) comes back from disk with its contents and anchors', () async {
+    PdfPageInput page(String head) {
+      final String t = '$head\n${'plain running prose of the page, ok ' * 3}\n';
+      final List<double> rects = <double>[];
+      int line = 0;
+      for (int i = 0; i < t.length; i++) {
+        if (t[i] == '\n') {
+          rects.addAll(<double>[0, 0, 0, 0]);
+          line++;
+        } else {
+          final double x = 10 + (line == 0 ? i : i - head.length - 1) * 5;
+          rects.addAll(<double>[x, 280 - line * 20, x + 4, 270 - line * 20]);
+        }
+      }
+      return PdfPageInput(
+        text: t,
+        rects: rects,
+        width: 200,
+        height: 300,
+        links: const <PdfLinkInput>[
+          PdfLinkInput(rects: <double>[10, 280, 40, 270], page: 3),
+          PdfLinkInput(rects: <double>[10, 260, 40, 250], url: 'https://example.com'),
+        ],
+      );
+    }
+
+    final ReadingDocument made = PdfReflow.analyse(
+      <PdfPageInput>[page('One'), page('Two'), page('Three')],
+      title: 'T',
+      outline: const <PdfOutlineInput>[
+        PdfOutlineInput('Part', 1, 0),
+        PdfOutlineInput('Sub', 2, 1),
+        PdfOutlineInput('Three', 3, 0),
+      ],
+    );
+    await ReflowCache.write('pdf1', made, producer: 'pdf', version: PdfReflow.version);
+    final ReadingDocument? back = await ReflowCache.read('pdf1', producer: 'pdf', version: PdfReflow.version);
+    expect(back, isNotNull);
+    expect(back!.plainText, made.plainText);
+    expect(
+      <String>[for (final TocEntry t in back.toc) '${t.title}/${t.level}/${t.section}/${t.block}'],
+      <String>[for (final TocEntry t in made.toc) '${t.title}/${t.level}/${t.section}/${t.block}'],
+    );
+    expect(back.anchors, made.anchors);
+    expect(back.chapters.length, made.chapters.length);
+    expect(
+      <String?>[
+        for (final Section s in back.sections)
+          for (final Block b in s.blocks)
+            for (final Inline r in b.runs) r.href,
+      ],
+      <String?>[
+        for (final Section s in made.sections)
+          for (final Block b in s.blocks)
+            for (final Inline r in b.runs) r.href,
+      ],
+    );
   });
 }

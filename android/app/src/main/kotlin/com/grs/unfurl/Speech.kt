@@ -40,6 +40,9 @@ class Speech(private val context: Context, private val send: (String, Any?) -> U
             if (!ready) {
                 send("ttsError", "unavailable")
                 queued.clear()
+                // Drop the dead engine so the next play binds a fresh one.
+                tts?.shutdown()
+                tts = null
                 return@TextToSpeech
             }
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -59,7 +62,7 @@ class Speech(private val context: Context, private val send: (String, Any?) -> U
             tts?.setSpeechRate(rate)
             // Per-sentence volume: the sleep timer's fade (TTS has no live volume).
             val params = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0f, 1f)) }
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
+            if (tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, id) != TextToSpeech.SUCCESS) send("ttsError", id)
         }
         return true
     }

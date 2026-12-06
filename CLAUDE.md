@@ -86,9 +86,9 @@ python3 tool/make_fixtures.py                            # regenerate test/fixtu
 - **Positions and marks** are `Locator`s (text-quote anchor plus section/block/offset and
   page/char hints); per-document data is keyed by a fingerprint (size plus FNV-1a of the first
   and last 64 KB).
-- **DB:** drift, schema version 5, FTS5 over entry name, title and author kept by triggers. v3
+- **DB:** drift, schema version 6, FTS5 over entry name, title and author kept by triggers. v3
   tables: `reading_sessions` (raw, open ones recovered at launch), `daily_stats`, `book_stats`,
-  `book_days` (aggregates). Schema 5: a Recents row keeps where its file came from (`FileSource`).
+  `book_days` (aggregates). Schema 5: a Recents row keeps where its file came from (`FileSource`). Schema 6: an index on `entries.uri`.
   `test/core/query_plans_test.dart` fails if a filtered query on a
   growing table scans it.
 - **Tracking:** `core/tracking/`: a pure `LiveSession` accumulator, `ReadingSessionTracker`
@@ -370,5 +370,8 @@ Flutter tool only. Play declaration draft for all-files access, if it comes back
 - `dynamic_color` 2.x builds `material_ui` schemes; Unfurl reads only the `CorePalette` seed.
 - A route transition must not swap curves mid-flight: after a predictive back gesture starts,
   `unfurlPage` stays linear until the route is at rest or gone.
+- The emulator's 3 GB RAM puts motion at Subtle, so Reader mode there has no slide pager (`PageView`): pager
+  bugs (the reader snapping back near the start after a jump, 5 December 2026) only show on phones at
+  Expressive. Force Expressive in a test build to reproduce them.
 - The local emulator (Pixel_9_Pro AVD, 3 GB RAM, nearly full disk) is slow and can't fit a debug
   APK; test with `flutter build apk --profile --target-platform android-arm64`.

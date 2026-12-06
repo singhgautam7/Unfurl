@@ -12,6 +12,7 @@ import 'package:pdfrx/pdfrx.dart';
 
 import '../../core/db/database.dart';
 import '../../core/files.dart';
+import '../../core/library/access.dart';
 import '../../core/library/enrich.dart';
 import '../../core/reflow_cache.dart';
 import '../../core/library/library.dart';
@@ -47,6 +48,7 @@ import '../reader/sheets.dart';
 import '../reader/unfurl_transition.dart';
 import '../settings/settings_controller.dart';
 import '../insights/book_insights.dart';
+import '../viewer/access_view.dart';
 import '../viewer/document_screen.dart';
 import 'pdf_pages.dart';
 import 'pdf_render.dart';
@@ -72,6 +74,28 @@ void _keepReflow(String fingerprint, ReadingDocument r) {
   }
 }
 
+/// Where [needle] occurs in [hay], ignoring case, as (start, end) offsets into [hay] itself (lower-casing first
+/// can change a text's length, as "İ" does). Whitespace in the needle matches any run of whitespace, so a phrase
+/// found across a line break matches, and a hyphen at a line end ("hyph-\nenation") is let through when the needle
+/// has none. Hits don't overlap: "aa" in "aaaa" is found twice.
+@visibleForTesting
+List<(int, int)> searchRanges(String hay, String needle) {
+  final List<String> words = needle.trim().split(RegExp(r'\s+'));
+  if (needle.trim().isEmpty) return const <(int, int)>[];
+  // Between the letters of a word: nothing, or a hyphen and a line break.
+  final String word = words.map((String w) => w.split('').map(RegExp.escape).join(r'(?:-[\r\n]+\s*)?')).join(r'\s+');
+  return <(int, int)>[for (final Match m in RegExp(word, caseSensitive: false).allMatches(hay)) (m.start, m.end)];
+}
+
+/// The starts of [searchRanges].
+@visibleForTesting
+List<int> searchMatches(String hay, String needle) => <int>[for (final (int s, int _) in searchRanges(hay, needle)) s];
+
+/// Reading progress, 0..1: the line at the top of the view, or 1 once the end of the document is on screen.
+@visibleForTesting
+double pdfProgress(int page, int pages, double offset, {bool atEnd = false}) =>
+    pageProgress(page, pages, offset, atEnd: atEnd);
+
 /// PDF: faithful Page view by default (or Reader, per Settings), with the
 /// Page ⇄ Reader toggle (R1 to R6).
 class PdfScreen extends ConsumerStatefulWidget {
@@ -88,8 +112,13 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
   PdfDocument? _pdf;
   PageRenderer? _renderer;
   bool _failed = false;
+  AccessProblem? _access;
   bool _cancelled = false;
   List<PdfOutlineNode> _outline = const <PdfOutlineNode>[];
+
+  /// The outline load in flight: Contents waits for it, so a tap before it lands is not taken for a PDF with
+  /// no outline (which would start Reader mode's whole preparation to find headings).
+  Future<List<PdfOutlineNode>>? _outlineLoad;
   final Map<int, PageText> _texts = <int, PageText>{};
   final Map<int, List<PdfLink>> _links = <int, List<PdfLink>>{};
   final Map<int, Rect> _crops = <int, Rect>{};
@@ -97,9 +126,11 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
   bool _reader = false;
   ReadingDocument? _reflow;
   bool _reflowing = false;
+  bool _reflowFailed = false;
 
   /// Reader mode's preparation, 0..1: reading each page's text, then laying it out.
   final ValueNotifier<double> _reflowProgress = ValueNotifier<double>(0);
+  int _lastPercent = -1;
   Locator? _readerStart;
   bool _simplifiedSeen = false;
   final GlobalKey<ReaderScaffoldState> _readerKey = GlobalKey<ReaderScaffoldState>();
@@ -127,9 +158,18 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
   late final AutoAdvance _auto;
   late final SleepTimer _sleep = SleepTimer(onExpire: () => _auto.pause());
   double _pageOffset = 0;
+  bool _atEnd = false;
+
+  /// Page view shows the saved place. Until then the view reports whatever page the layout starts on:
+  /// that is not the reader's place, and nothing is saved from it.
+  bool _placed = false;
   int? _lastPage;
   String? _backChip;
   int? _backTo;
+
+  /// The place the chip returns to is later than where the jump landed (arrow after the label).
+  bool _backAhead = false;
+  int _backSeq = 0;
   List<Annotation> _annotations = const <Annotation>[];
   StreamSubscription<List<Annotation>>? _annSub;
   StreamSubscription<int>? _volSub;
@@ -149,8 +189,10 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
 
   // Search.
   bool _searching = false;
+  final TextEditingController _searchText = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
   String _query = '';
-  List<(int, int)> _hits = const <(int, int)>[];
+  List<(int, int, int)> _hits = const <(int, int, int)>[];
   int _hit = 0;
   int _indexed = 0;
   bool _resultsOpen = true;
@@ -210,7 +252,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     WidgetsBinding.instance.removeObserver(this);
     // The document closes below, so the last position is taken from text
     // already read for this page, or the page alone.
-    if (!_reader && _pdf != null) unawaited(_save(locator: _pageLocatorNow()));
+    if (!_reader && _pdf != null && _placed) unawaited(_save(locator: _pageLocatorNow()));
     _saveTimer?.cancel();
     _auto.dispose();
     _sleep.dispose();
@@ -222,8 +264,12 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     _pageN.dispose();
     _searchTick.dispose();
     _searchTimer?.cancel();
-    unawaited(_pdf?.dispose());
-    if (_fd != null) unawaited(Platform.closeFd(_fd!));
+    _searchText.dispose();
+    _searchFocus.dispose();
+    // PDFium finishes with the descriptor before it is closed.
+    final int? fd = _fd;
+    final Future<void>? closing = _pdf?.dispose();
+    unawaited((closing ?? Future<void>.value()).whenComplete(() => fd == null ? null : Platform.closeFd(fd)));
     unawaited(Platform.keepScreenOn(on: false));
     unawaited(Platform.volumeKeys(on: false));
     unawaited(Platform.setBrightness(null));
@@ -239,12 +285,24 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
   // ------------------------------------------------------------ open
 
   Future<void> _open() async {
-    await pdfrxFlutterInitialize();
-    _fd = await Platform.openFd(doc.ref.uri);
-    if (_fd == null) return setState(() => _failed = true);
+    final int? fd = await () async {
+      try {
+        await pdfrxFlutterInitialize();
+        return await Platform.openFd(doc.ref.uri);
+      } catch (_) {
+        return null;
+      }
+    }();
+    if (!mounted) {
+      if (fd != null) unawaited(Platform.closeFd(fd));
+      return;
+    }
+    _fd = fd;
+    if (fd == null) return unawaited(_noAccess());
     int attempts = 0;
+    PdfDocument? opened;
     try {
-      final PdfDocument pdf = await Files.openPdf(
+      final PdfDocument pdf = opened = await Files.openPdf(
         Fd(_fd!),
         name: doc.ref.name,
         passwordProvider: () async {
@@ -254,7 +312,11 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
           return pw;
         },
       );
-      if (!mounted) return;
+      if (!mounted) {
+        _fd = null;
+        unawaited(pdf.dispose().whenComplete(() => Platform.closeFd(fd)));
+        return;
+      }
       final int dpr = (MediaQuery.devicePixelRatioOf(context) * 10).round();
       _pdf = pdf;
       // A file opened from outside the library gets its cover here.
@@ -268,39 +330,67 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       await ref.read(libraryProvider).touch(doc.fingerprint, doc.ref, units: pdf.pages.length);
       if (!mounted) return;
       setState(() {});
+      _outlineLoad = pdf.loadOutline().catchError((Object _) => const <PdfOutlineNode>[]);
       unawaited(
-        pdf.loadOutline().then((List<PdfOutlineNode> o) {
+        _outlineLoad!.then((List<PdfOutlineNode> o) {
           if (mounted) setState(() => _outline = o);
         }),
       );
       if (_reader) {
         unawaited(_ensureReflow());
       } else {
-        if (_readerStart?.page != null) unawaited(_restorePagePosition(_readerStart!));
+        if (_readerStart?.page != null) {
+          unawaited(_restorePagePosition(_readerStart!));
+        } else {
+          _placed = true;
+        }
         unawaited(_warmReflow());
       }
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted) {
+        // Dispose has not seen a document: release what this call opened.
+        if (_pdf == null) {
+          _fd = null;
+          unawaited((opened?.dispose() ?? Future<void>.value()).whenComplete(() => Platform.closeFd(fd)));
+        }
+        return;
+      }
       if (_cancelled) {
         Navigator.of(context).maybePop();
       } else {
+        // Damaged or locked beyond opening (data rule 8): off Home and Recents, unless it has a saved place.
+        if (opened == null) unawaited(_library.unreadable(doc.fingerprint));
         setState(() => _failed = true);
       }
     }
   }
 
+  /// No descriptor: an access problem, not damage, so the file stays in the library.
+  Future<void> _noAccess() async {
+    AccessProblem? problem;
+    try {
+      problem = (await _library.locate(doc.ref)).$2;
+    } catch (_) {}
+    if (mounted) setState(() => _access = problem ?? AccessProblem(state: FileAccess.unknown, ref: doc.ref));
+  }
+
   Future<void> _restorePagePosition(Locator at) async {
-    final int p = (at.page ?? 1).clamp(1, _pages);
-    final PageText t = await _text(p);
-    final int index =
-        at.pageStart != null &&
-            at.exact.isNotEmpty &&
-            at.pageStart! + at.exact.length <= t.text.length &&
-            t.text.substring(at.pageStart!, at.pageStart! + at.exact.length) == at.exact
-        ? at.pageStart!
-        : (at.quoteSearch(t.text) ?? at.pageStart ?? 0);
-    final double y = index < t.rects.length ? t.rects[index].top : 0;
-    if (mounted) _pagesKey.currentState?.goTo(p, fraction: y, animate: false);
+    try {
+      final int p = (at.page ?? 1).clamp(1, _pages);
+      final PageText t = await _text(p);
+      final int index =
+          at.pageStart != null &&
+              at.exact.isNotEmpty &&
+              at.pageStart! + at.exact.length <= t.text.length &&
+              t.text.substring(at.pageStart!, at.pageStart! + at.exact.length) == at.exact
+          ? at.pageStart!
+          : (at.quoteSearch(t.text) ?? at.pageStart ?? 0);
+      final double y = index < t.rects.length ? t.rects[index].top : 0;
+      if (mounted) _pagesKey.currentState?.goTo(p, fraction: y, animate: false);
+    } finally {
+      // The jump's own page reports arrive with the next frame: they are not a move of the reader's.
+      WidgetsBinding.instance.addPostFrameCallback((_) => _placed = true);
+    }
   }
 
   Future<String?> _askPassword({required bool wrong}) {
@@ -376,13 +466,38 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     );
   }
 
+  /// Pages whose rectangles are kept: the ones near the reader, the selection, the hit on show.
+  static const int _textCap = 32;
+
   Future<PageText> _text(int page) async {
     final PageText? t = _texts[page];
     if (t != null) return t;
     final PageText loaded = await PageText.load(_pdf!.pages[page - 1]);
     _texts[page] = loaded;
+    _trimTexts(page);
     if (mounted) setState(() {});
     return loaded;
+  }
+
+  /// Drops the pages farthest from the one on screen once [_textCap] is passed, never [keep] or the selection's.
+  void _trimTexts(int keep) {
+    if (_texts.length <= _textCap) return;
+    final int? selected = _selection?.$1;
+    final List<int> far = _texts.keys.where((int p) => p != keep && p != _page && p != selected).toList()
+      ..sort((int a, int b) => (b - _page).abs().compareTo((a - _page).abs()));
+    for (final int p in far.take(_texts.length - _textCap)) {
+      _texts.remove(p);
+    }
+  }
+
+  /// Search's index: each page's plain text, no rectangles.
+  final Map<int, String> _plain = <int, String>{};
+
+  Future<String> _plainText(int page) async {
+    final String? known = _texts[page]?.text ?? _plain[page];
+    if (known != null) return known;
+    final PdfPageRawText? raw = await _pdf!.pages[page - 1].loadText();
+    return _plain[page] = raw?.fullText ?? '';
   }
 
   Future<List<PdfLink>> _linksOf(int page) async =>
@@ -394,7 +509,10 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     final ReadingDocument? cached = _recentReflow(doc.fingerprint);
     if (cached != null) return setState(() => _reflow = cached);
     if (_reflowing || _pdf == null) return;
-    setState(() => _reflowing = true);
+    setState(() {
+      _reflowing = true;
+      _reflowFailed = false;
+    });
     // Prepared before, on this or an earlier visit: read back from disk.
     final ReadingDocument? kept = await ReflowCache.read(doc.fingerprint, producer: 'pdf', version: PdfReflow.version);
     if (kept != null) {
@@ -407,29 +525,69 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       }
       return;
     }
+    try {
+      await _prepareReflow();
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _reflowing = false;
+          _reflowFailed = true;
+        });
+      }
+    }
+  }
+
+  Future<void> _prepareReflow() async {
     final List<PdfPageInput> inputs = <PdfPageInput>[];
     final Map<String, Uint8List> images = <String, Uint8List>{};
     final List<PdfPage> pages = _pdf!.pages;
-    _reflowProgress.value = 0;
+    _lastPercent = -1;
+    _setReflowProgress(0);
+    // Pass 1: every page's text (cheap).
+    final List<PdfPageInput> texts = <PdfPageInput>[];
     for (final PdfPage p in pages) {
       if (!mounted) return;
       final PdfPageRawText? raw = await p.loadText();
-      final PdfPageInput text = PdfPageInput(
-        text: raw?.fullText ?? '',
-        rects: <double>[
-          for (final PdfRect r in raw?.charRects ?? const <PdfRect>[]) ...<double>[r.left, r.top, r.right, r.bottom],
-        ],
-        width: p.width,
-        height: p.height,
+      texts.add(
+        PdfPageInput(
+          text: raw?.fullText ?? '',
+          rects: <double>[
+            for (final PdfRect r in raw?.charRects ?? const <PdfRect>[]) ...<double>[r.left, r.top, r.right, r.bottom],
+          ],
+          width: p.width,
+          height: p.height,
+        ),
       );
-      // Tables become text; figures stay pictures, kept as sharp crops.
-      final (List<double> regions, List<PdfTable> tables) = await _regions(p, text);
-      for (int k = 0; k + 3 < regions.length; k += 4) {
-        final Uint8List? png = await _crop(p, regions.sublist(k, k + 4));
-        if (png != null) images[PdfReflow.regionKey(p.pageNumber, k ~/ 4)] = png;
-      }
+      _setReflowProgress(0.1 * texts.length / pages.length);
+    }
+    // Pass 2: the text decides which pages need pixels at all; the rest get
+    // their text grids found in one isolate.
+    final List<(List<double>, List<PdfTable>)?> skipped = await _planPages(texts);
+    // Pages that need pixels: PDFium renders one after another while earlier pages are searched on their own
+    // isolates, at most three at a time (each holds its page's pixels).
+    final List<Future<(List<double>, List<PdfTable>)>?> scans = List<Future<(List<double>, List<PdfTable>)>?>.filled(
+      pages.length,
+      null,
+    );
+    final List<Future<(List<double>, List<PdfTable>)>> inFlight = <Future<(List<double>, List<PdfTable>)>>[];
+    for (int i = 0; i < pages.length; i++) {
+      if (skipped[i] != null) continue;
       if (!mounted) return;
-      _reflowProgress.value = 0.9 * (inputs.length + 1) / pages.length;
+      // Errors surface where the scan is awaited below.
+      inFlight.add(scans[i] = _scan(pages[i], texts[i], images)..ignore());
+      if (inFlight.length >= 3) await inFlight.removeAt(0);
+      _setReflowProgress(0.1 + 0.7 * (i + 1) / pages.length);
+    }
+    // Tables become text; figures stay pictures, kept as sharp crops.
+    for (int i = 0; i < pages.length; i++) {
+      if (!mounted) return;
+      final PdfPage p = pages[i];
+      final PdfPageInput text = texts[i];
+      final (List<double> regions, List<PdfTable> tables) = skipped[i] ?? await scans[i]!;
+      if (!mounted) return;
+      _setReflowProgress(0.8 + 0.1 * (i + 1) / pages.length);
+      // Links without auto-detection (Page view's own are kept apart): the file's own links.
+      final List<PdfLink> links = await p.loadLinks(compact: true, enableAutoLinkDetection: false);
       inputs.add(
         PdfPageInput(
           text: text.text,
@@ -438,24 +596,53 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
           height: text.height,
           regions: regions,
           tables: tables,
+          links: <PdfLinkInput>[
+            for (final PdfLink l in links)
+              if (l.dest != null || l.url != null)
+                PdfLinkInput(
+                  rects: <double>[
+                    for (final PdfRect r in l.rects) ...<double>[r.left, r.top, r.right, r.bottom],
+                  ],
+                  page: l.dest?.pageNumber,
+                  url: l.url?.toString(),
+                ),
+          ],
         ),
       );
     }
-    final ReadingDocument r;
-    try {
-      r = await _analyse(inputs, doc.record.title ?? _stem(doc.ref.name), images);
-    } catch (_) {
-      if (mounted) setState(() => _reflowing = false);
-      rethrow;
+    // The file's own outline decides the chapters, as plain data.
+    final List<PdfOutlineInput> outline = <PdfOutlineInput>[];
+    void walk(List<PdfOutlineNode> nodes, int level) {
+      for (final PdfOutlineNode n in nodes) {
+        if (n.dest != null) outline.add(PdfOutlineInput(n.title, n.dest!.pageNumber, level));
+        walk(n.children, level + 1);
+      }
     }
+
+    walk(await _pdf!.loadOutline(), 0);
+    final ReadingDocument r = await _analyse(inputs, doc.record.title ?? _stem(doc.ref.name), images, outline);
     _keepReflow(doc.fingerprint, r);
     unawaited(ReflowCache.write(doc.fingerprint, r, producer: 'pdf', version: PdfReflow.version));
-    if (mounted) {
-      setState(() {
-        _reflow = r;
-        _reflowing = false;
-      });
+    if (!mounted) return;
+    setState(() {
+      _reflow = r;
+      _reflowing = false;
+    });
+    // Preparation outlives the loading card: back in Page view, say when it is ready.
+    if (!_reader) {
+      AppSnackbar.show(
+        context,
+        SnackMessage(text: 'Reader mode is ready', actionLabel: 'Open', onAction: () => unawaited(_toReader())),
+      );
     }
+  }
+
+  /// At most one update per whole percent: each starts a short tween and frames.
+  void _setReflowProgress(double v) {
+    final int pct = (v * 100).floor();
+    if (pct == _lastPercent) return;
+    _lastPercent = pct;
+    _reflowProgress.value = pct / 100;
   }
 
   /// Reader mode prepared on an earlier visit is read back in the background,
@@ -472,8 +659,27 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
   }
 
   /// Static, so the isolate's closure carries only the page text.
-  static Future<ReadingDocument> _analyse(List<PdfPageInput> inputs, String title, Map<String, Uint8List> images) =>
-      Isolate.run(() => PdfReflow.analyse(inputs, title: title, images: images));
+  static Future<ReadingDocument> _analyse(
+    List<PdfPageInput> inputs,
+    String title,
+    Map<String, Uint8List> images,
+    List<PdfOutlineInput> outline,
+  ) => Isolate.run(() => PdfReflow.analyse(inputs, title: title, images: images, outline: outline));
+
+  /// A page's regions, and its figures cropped into [images] as soon as they are known, so the crops overlap the
+  /// scans of the pages after it.
+  static Future<(List<double>, List<PdfTable>)> _scan(
+    PdfPage page,
+    PdfPageInput text,
+    Map<String, Uint8List> images,
+  ) async {
+    final (List<double> regions, List<PdfTable> tables) found = await _regions(page, text);
+    for (int k = 0; k + 3 < found.$1.length; k += 4) {
+      final Uint8List? png = await _crop(page, found.$1.sublist(k, k + 4));
+      if (png != null) images[PdfReflow.regionKey(page.pageNumber, k ~/ 4)] = png;
+    }
+    return found;
+  }
 
   /// The page drawn 720px wide (rules a point thick still show), searched
   /// off the UI isolate: figures (l, t, r, b each) and tables.
@@ -485,11 +691,21 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       backgroundColor: 0xFFFFFFFF,
     );
     if (img == null) return Isolate.run(() => _split(text, null, 0, 0));
-    final TransferableTypedData px = TransferableTypedData.fromList(<Uint8List>[Uint8List.fromList(img.pixels)]);
+    // One copy, straight from PDFium's buffer.
+    final TransferableTypedData px = TransferableTypedData.fromList(<Uint8List>[img.pixels]);
     final int iw = img.width, ih = img.height;
     img.dispose();
     return Isolate.run(() => _split(text, px.materialize().asUint8List(), iw, ih));
   }
+
+  /// For each page, null when it needs a render, else the regions found from its text alone. One isolate for all
+  /// of them; static, so the closure carries only the pages' text.
+  static Future<List<(List<double>, List<PdfTable>)?>> _planPages(List<PdfPageInput> texts) => Isolate.run(() {
+    final PdfBody body = PdfBody.of(texts);
+    return <(List<double>, List<PdfTable>)?>[
+      for (final PdfPageInput t in texts) PdfReflow.needsPixels(t, body) ? null : _split(t, null, 0, 0),
+    ];
+  });
 
   static (List<double>, List<PdfTable>) _split(PdfPageInput text, Uint8List? px, int w, int h) {
     final List<double> found = PdfReflow.findRegions(text, px, w, h);
@@ -517,22 +733,16 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       backgroundColor: 0xFFFFFFFF,
     );
     if (img == null) return null;
-    try {
-      final ui.Image image = await img.createImage();
-      final ByteData? png = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      return png?.buffer.asUint8List();
-    } finally {
-      img.dispose();
-    }
+    // Encoded on an isolate: the engine's encoder is one thread, and a book of figures waited on it.
+    final TransferableTypedData px = TransferableTypedData.fromList(<Uint8List>[img.pixels]);
+    final int w = img.width, h = img.height;
+    img.dispose();
+    return Isolate.run(() => encodePng(px.materialize().asUint8List(), w, h));
   }
 
   static String _stem(String n) => n.contains('.') ? n.substring(0, n.lastIndexOf('.')) : n;
 
   Future<void> _toReader() async {
-    // First time: switch at once; the loading card covers the reflow, and
-    // the position is known long before the reader is.
-    if (_reflow == null) setState(() => _reader = true);
     // Where the eye is, not the top line: a table mid-screen opens on the
     // reader page that holds it. No quote, so the page hints decide (a
     // table's own words aren't in the reflow).
@@ -540,12 +750,20 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     final PageText t = await _text(page);
     final Locator here = Locator(page: page, pageStart: t.firstAtOrBelow(y), progress: (page - 1 + y) / _pages);
     if (!mounted) return;
+    // The place is known before Reader mode can exist, and the reader reads
+    // its start once, when it is built: so the switch (and the reflow that may
+    // already be waiting) happens only now, with the place in the same step.
+    _saveTimer?.cancel();
+    unawaited(_save(locator: here));
     setState(() {
       _readerStart = here;
       _reader = true;
       _selection = null;
       _searching = false;
+      _searchGen++;
+      _plain.clear();
     });
+    _searchText.clear();
     await _ensureReflow();
   }
 
@@ -558,6 +776,8 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       _readerStart = at;
       _page = (at.page ?? _page).clamp(1, _pages);
       _pageOffset = 0;
+      _atEnd = false;
+      _placed = false;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_restorePagePosition(at));
@@ -569,7 +789,9 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
 
   Locator _pageLocatorNow() {
     final PageText? t = _texts[_page];
-    return t == null ? Locator.inPage(_page, '', 0, progress: (_page - 1 + _pageOffset) / _pages) : _locatorIn(t);
+    return t == null
+        ? Locator.inPage(_page, '', 0, progress: pdfProgress(_page, _pages, _pageOffset, atEnd: _atEnd))
+        : _locatorIn(t);
   }
 
   Locator _locatorIn(PageText t) {
@@ -579,7 +801,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       t.text,
       i,
       length: math.min(24, math.max(0, t.text.length - i)),
-      progress: (_page - 1 + _pageOffset) / _pages,
+      progress: pdfProgress(_page, _pages, _pageOffset, atEnd: _atEnd),
     );
   }
 
@@ -591,7 +813,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       t.text,
       i,
       length: math.min(24, math.max(0, t.text.length - i)),
-      progress: (_page - 1 + _pageOffset) / _pages,
+      progress: pdfProgress(_page, _pages, _pageOffset, atEnd: _atEnd),
     );
   }
 
@@ -599,6 +821,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     final bool changed = page != _page;
     _page = page;
     _pageOffset = offset;
+    _atEnd = _pagesKey.currentState?.atEnd ?? false;
     if (changed) {
       // A turned page takes its selection with it (continuous keeps it:
       // the page is still there to scroll back to).
@@ -611,17 +834,18 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       if (ref.read(readingPrefsProvider).pdfCrop) _ensureCrops();
       unawaited(_text(page));
     }
+    if (!_placed) return;
     _saveTimer?.cancel();
     _saveTimer = Timer(Motion.saveDelay, _save);
   }
 
   Future<void> _save({Locator? locator}) async {
-    if (_pdf == null) return;
+    if (_pdf == null || (locator == null && !_placed)) return;
     final Locator l = locator ?? await _pageLocator();
     await _library.savePosition(
       doc.fingerprint,
       locator: l.toJson(),
-      progress: _page >= _pages && _pageOffset > 0.5 ? 1 : (_page - 1 + _pageOffset) / _pages,
+      progress: pdfProgress(_page, _pages, _pageOffset, atEnd: _atEnd),
       where: 'Page ${l.page ?? _page} of $_pages',
       mode: _reader ? 'reader' : 'page',
     );
@@ -636,11 +860,14 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
   }
 
   void _jumpWithBack(int page) {
-    final int from = _page;
+    // While the chip shows (a scrubber drag jumps on every tick), "back" stays where the jump began.
+    final int from = _backChip != null ? (_backTo ?? _page) : _page;
     _goToPage(page);
     setState(() {
+      _backAhead = from > page;
       _backTo = from;
-      _backChip = 'Back to p. $from';
+      _backChip = 'Go back to page $from';
+      _backSeq++;
     });
   }
 
@@ -671,7 +898,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     }
     for (int i = 0; i < _hits.length; i++) {
       if (_hits[i].$1 != page) continue;
-      for (final Rect r in t.boxes(_hits[i].$2, _hits[i].$2 + _query.length)) {
+      for (final Rect r in t.boxes(_hits[i].$2, _hits[i].$2 + _hits[i].$3)) {
         out.add((r, theme.handle.withValues(alpha: i == _hit ? 0.55 : 0.28)));
       }
     }
@@ -822,8 +1049,8 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     final String quote = _selectedText;
     final Annotation? over = _highlightOver(s);
     final int id = over?.id ?? await _addHighlight(s, 0);
-    _clearSelection();
     if (!mounted) return;
+    _clearSelection();
     final String? text = await showNoteSheet(
       context,
       quote: quote,
@@ -879,6 +1106,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       return;
     }
     final PageText t = await _text(_page);
+    if (!mounted) return;
     final Locator l = Locator.inPage(
       _page,
       t.text,
@@ -886,6 +1114,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       length: math.min(24, t.text.length),
       progress: (_page - 1) / _pages,
     );
+    final String flat = t.text.replaceAll(RegExp(r'\s+'), ' ').trim();
     await ref
         .read(libraryProvider)
         .addAnnotation(
@@ -893,9 +1122,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
             fingerprint: doc.fingerprint,
             kind: 'bookmark',
             locator: l.toJson(),
-            quote: Value<String>(
-              '${t.text.replaceAll(RegExp(r'\s+'), ' ').trim().substring(0, math.min(60, t.text.trim().length))}…',
-            ),
+            quote: Value<String>('${flat.substring(0, math.min(60, flat.length))}…'),
             label: Value<String>('Page $_page'),
             progress: Value<double>(l.progress),
             mode: const Value<String>('page'),
@@ -913,55 +1140,89 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     _searchTimer = Timer(Motion.searchDelay, () => unawaited(_search(q)));
   }
 
+  /// Which search is current: a newer one stops an older one's loop.
+  int _searchGen = 0;
+
   Future<void> _search(String q) async {
-    final String needle = q.trim().toLowerCase();
+    final String needle = q.trim();
+    final int gen = ++_searchGen;
     // One rebuild clears the old hits drawn on the pages.
     setState(() {
       _query = needle;
-      _hits = const <(int, int)>[];
+      _hits = const <(int, int, int)>[];
       _hit = 0;
       _indexed = 0;
     });
     _searchTick.value++;
     if (needle.length < 2) return;
-    final List<(int, int)> hits = <(int, int)>[];
+    final List<(int, int, int)> hits = <(int, int, int)>[];
     _hitsClock = Stopwatch()..start();
     bool went = false;
+    final int here = _page;
     for (int p = 1; p <= _pages; p++) {
-      if (_query != needle || !mounted) return;
-      final String hay = (await _text(p)).text.toLowerCase();
-      int from = 0;
-      while (true) {
-        final int at = hay.indexOf(needle, from);
-        if (at < 0) break;
-        hits.add((p, at));
-        from = at + needle.length;
+      if (gen != _searchGen || !mounted) return;
+      final String hay = await _plainText(p);
+      if (gen != _searchGen || !mounted) return;
+      for (final (int at, int end) in searchRanges(hay, needle)) {
+        hits.add((p, at, end - at));
       }
-      // The count updates as the index builds, about five times a second, and
+      // The count updates as the index builds, at most every [Motion.coalesce], and
       // only the search bar and results panel rebuild.
       _indexed = p;
-      if (_hitsClock.elapsedMilliseconds >= 200 || p == _pages) {
+      if (_hitsClock.elapsed >= Motion.coalesce || p == _pages) {
         _hitsClock.reset();
-        _hits = List<(int, int)>.of(hits);
+        _hits = List<(int, int, int)>.of(hits);
         _searchTick.value++;
         // The pages draw the final set of hits once, not once per page indexed.
         if (p == _pages && mounted) setState(() {});
       }
-      if (!went && hits.isNotEmpty) {
+      // The hit nearest the page in front: the first one from here on.
+      if (!went && hits.isNotEmpty && hits.last.$1 >= here) {
         went = true;
-        _hits = List<(int, int)>.of(hits);
-        _goToHit(0);
+        _hits = List<(int, int, int)>.of(hits);
+        unawaited(_goToHit(hits.indexWhere(((int, int, int) h) => h.$1 >= here)));
       }
+    }
+    // Nothing from here on: the last one before it.
+    if (!went && hits.isNotEmpty && gen == _searchGen && mounted) {
+      _hits = List<(int, int, int)>.of(hits);
+      unawaited(_goToHit(hits.length - 1));
     }
   }
 
-  void _goToHit(int i) {
+  /// Closing search stops a scan in flight, lets go of the index and puts the keyboard away.
+  /// The keyboard opens once, here: the field has no autofocus, so nothing else can bring it back.
+  void _openSearch() {
+    setState(() => _searching = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _searching) _searchFocus.requestFocus();
+    });
+  }
+
+  void _closeSearch() {
+    _searchGen++;
+    _searchTimer?.cancel();
+    _plain.clear();
+    dismissKeyboard();
+    _searchText.clear();
+    setState(() {
+      _searching = false;
+      _hits = const <(int, int, int)>[];
+      _query = '';
+    });
+    _searchTick.value++;
+  }
+
+  Future<void> _goToHit(int i) async {
     if (_hits.isEmpty) return;
+    final int gen = _searchGen;
     setState(() => _hit = i % _hits.length);
     _searchTick.value++;
-    final (int p, int idx) = _hits[_hit];
-    final PageText? t = _texts[p];
-    _goToPage(p, fraction: t != null && idx < t.rects.length ? math.max(0, t.rects[idx].top - 0.1) : 0);
+    final (int p, int idx, int _) = _hits[_hit];
+    // Rectangles only for the page of this hit.
+    final PageText t = await _text(p);
+    if (!mounted || gen != _searchGen) return;
+    _goToPage(p, fraction: idx < t.rects.length ? math.max(0, t.rects[idx].top - 0.1) : 0);
   }
 
   // ------------------------------------------------------------ chrome
@@ -996,6 +1257,11 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
   }
 
   Future<void> _contents() async {
+    if (_outline.isEmpty) {
+      final List<PdfOutlineNode>? o = await _outlineLoad;
+      if (!mounted) return;
+      if (o != null && _outline.isEmpty) _outline = o;
+    }
     // Headings come from the reflow; prepare it if the PDF has no outline.
     if (_outline.isEmpty && _reflow == null) await _ensureReflow();
     if (!mounted) return;
@@ -1104,14 +1370,15 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       title: title,
       author: doc.record.author,
       facts: <(String, String)>[
-        ('Location', doc.ref.name),
+        ('Location', ''),
         ('Size', '${Files.size(doc.ref.size)} · PDF'),
         ('Pages', '$_pages'),
-        ('Progress', '${((_page - 1) / math.max(1, _pages - 1) * 100).round()}% · Page $_page'),
+        ('Progress', '${(pdfProgress(_page, _pages, _pageOffset, atEnd: _atEnd) * 100).round()}% · Page $_page'),
         ('Highlights', '${hl.length}${notes > 0 ? ' · $notes ${notes == 1 ? 'note' : 'notes'}' : ''}'),
         ('Added', Files.when(doc.record.addedAt.millisecondsSinceEpoch)),
       ],
       highlights: hl.length,
+      ref: doc.ref,
       onExport: () async {
         final StringBuffer md = StringBuffer('# $title\n');
         for (final Annotation a in hl..sort((Annotation a, Annotation b) => a.progress.compareTo(b.progress))) {
@@ -1143,12 +1410,20 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     return showComfortSheet(context, auto: _auto, timer: _sleep, onSleep: () => unawaited(_openSleep()));
   }
 
+  Future<void> _goToSheet() async {
+    if (!mounted) return;
+    final int? page = await showGoToSheet(context, current: _page, pages: _pages);
+    if (page != null && page != _page) _jumpWithBack(page);
+  }
+
   Future<void> _overflow(BuildContext anchor) async {
     final String? choice = await showAppMenu<String>(
       context: context,
       anchorContext: anchor,
       entries: const <AppMenuEntry<String>>[
+        AppMenuEntry<String>(value: 'search', label: 'Search in PDF', icon: AppIcons.search),
         kReaderModeEntry,
+        AppMenuEntry<String>(value: 'goto', label: 'Go to page', icon: AppIcons.arrowForward),
         AppMenuEntry<String>(value: 'info', label: 'Book info', icon: AppIcons.info),
         kInsightsEntry,
         AppMenuEntry<String>(value: 'auto', label: 'Auto-scroll or page turn', icon: AppIcons.autoplay),
@@ -1158,8 +1433,12 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       ],
     );
     switch (choice) {
+      case 'search':
+        _openSearch();
       case 'reader':
         await _toReader();
+      case 'goto':
+        await _goToSheet();
       case 'info':
         await _bookInfo();
       case 'insights':
@@ -1177,7 +1456,31 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
 
   @override
   Widget build(BuildContext context) {
+    // Page settings' switch applies at once (Auto-scroll keeps it lit anyway).
+    ref.listen<bool>(readingPrefsProvider.select((ReadingPrefs p) => p.keepScreenOn), (bool? _, bool on) {
+      unawaited(Platform.keepScreenOn(on: on || _auto.running));
+    });
     if (_failed) return corruptState(context, doc.ref);
+    final AccessProblem? access = _access;
+    if (access != null) {
+      return AccessView(
+        problem: access,
+        onRelink: (DocRef to) async {
+          if (mounted) Navigator.of(context).maybePop();
+        },
+        onGone: () => setState(
+          () => _access = AccessProblem(
+            state: FileAccess.gone,
+            ref: doc.ref,
+            docId: access.docId,
+            sender: access.sender,
+            exists: false,
+            folderApp: access.folderApp,
+            sdk: access.sdk,
+          ),
+        ),
+      );
+    }
     final UnfurlColors c = context.colors;
     final PdfDocument? pdf = _pdf;
     if (pdf == null) return OpeningCard(ref: doc.ref);
@@ -1201,13 +1504,17 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
             duration: Motion.of(context, Motion.fast),
             child: KeyedSubtree(
               key: ValueKey<bool>(_reflow == null),
-              child: _reflow == null
+              child: _reflow == null && _reflowFailed
+                  ? _reflowFailedState()
+                  : _reflow == null
                   ? OpeningCard(
                       ref: doc.ref,
                       label: 'Preparing Reader mode',
                       immediate: true,
                       progress: _reflowProgress,
                       onClose: () => _toPage(_readerStart ?? Locator(page: _page)),
+                      pages: _pages,
+                      onKeepReading: () => _toPage(_readerStart ?? Locator(page: _page)),
                     )
                   : _readerView(),
             ),
@@ -1231,6 +1538,25 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       );
     }
   }
+
+  Widget _reflowFailedState() => DocStateScaffoldWithToggle(
+    title: doc.record.title ?? _stem(doc.ref.name),
+    onPage: () => _toPage(_readerStart ?? Locator(page: _page)),
+    state: EmptyState(
+      icon: AppIcons.documentScanner,
+      tone: EmptyTone.neutral,
+      small: true,
+      title: 'Reader mode couldn’t be prepared',
+      message: 'Something in this file stopped it. Page view still shows every page as it is.',
+      actions: <Widget>[
+        AppButton(
+          label: 'Back to Page view',
+          icon: AppIcons.article,
+          onPressed: () => _toPage(_readerStart ?? Locator(page: _page)),
+        ),
+      ],
+    ),
+  );
 
   Widget _readerView() {
     final ReadingDocument r = _reflow!;
@@ -1257,6 +1583,7 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     }
     return ReaderScaffold(
       key: _readerKey,
+      ownsWindow: false,
       doc: doc,
       reading: r,
       layoutCache: _layouts,
@@ -1289,16 +1616,11 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
       onPopInvokedWithResult: (bool did, Object? _) {
         if (did) return;
         if (selecting) return _clearSelection();
-        if (_searching) {
-          setState(() {
-            _searching = false;
-            _hits = const <(int, int)>[];
-            _query = '';
-          });
-          return;
-        }
+        if (_searching) return searchBack(context, _closeSearch);
       },
       child: Scaffold(
+        // As in the reader: the keyboard over a sheet must not resize the pages (each resize re-lays them out).
+        resizeToAvoidBottomInset: false,
         backgroundColor: c.surfaceContainer,
         body: Stack(
           key: _bodyKey,
@@ -1396,122 +1718,122 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
                   ),
                 ),
               ),
+            _searchOverlay(),
             Positioned(
               top: 0,
               left: 0,
               right: 0,
-              child: _searching
-                  ? _searchBar(c)
-                  : ChromeSlide(
-                      visible: _chrome,
-                      child: ValueListenableBuilder<int>(
-                        valueListenable: _pageN,
-                        builder: (BuildContext context, int page, Widget? _) => ReaderTopBar(
-                          title: title,
-                          subtitle: 'p. $page of $_pages',
-                          onBack: () => Navigator.of(context).maybePop(),
-                          toggle: ModeToggle(reader: false, onChanged: (bool r) => r ? _toReader() : null),
-                          actions: <Widget>[
-                            AppIconButton(
-                              icon: AppIcons.search,
-                              filled: false,
-                              semanticLabel: 'Search in PDF',
-                              onPressed: () => setState(() => _searching = true),
-                            ),
-                            Builder(
-                              builder: (BuildContext b) => AppIconButton(
-                                icon: AppIcons.moreVert,
-                                filled: false,
-                                semanticLabel: 'More options',
-                                onPressed: () => _overflow(b),
-                              ),
-                            ),
-                          ],
+              child: ChromeSwitch(
+                showAlternate: _searching,
+                alternate: SearchHeader(
+                  hint: 'Search in PDF',
+                  controller: _searchText,
+                  focusNode: _searchFocus,
+                  onChanged: _searchSoon,
+                  onClose: _closeSearch,
+                ),
+                primary: ChromeSlide(
+                  visible: _chrome,
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: _pageN,
+                    builder: (BuildContext context, int page, Widget? _) => ReaderTopBar(
+                      title: title,
+                      onBack: () => Navigator.of(context).maybePop(),
+                      toggle: ModeToggle(reader: false, onChanged: (bool r) => r ? _toReader() : null),
+                      actions: <Widget>[
+                        Builder(
+                          builder: (BuildContext b) => AppIconButton(
+                            icon: AppIcons.moreVert,
+                            semanticLabel: 'More options',
+                            onPressed: () => _overflow(b),
+                          ),
                         ),
-                      ),
+                      ],
                     ),
+                  ),
+                ),
+              ),
             ),
             Positioned(
               left: 0,
               right: 0,
               bottom: 0,
-              child: _searching
-                  ? _results(c)
-                  : ChromeSlide(
-                      visible: _chrome,
-                      fromTop: false,
-                      child: ReaderBottomBar(
+              child: ChromeSwitch(
+                showAlternate: _searching,
+                fromTop: false,
+                alternate: const SizedBox.shrink(),
+                primary: ChromeSlide(
+                  visible: _chrome,
+                  fromTop: false,
+                  child: ReaderBottomBar(
+                    children: <Widget>[
+                      ValueListenableBuilder<int>(
+                        valueListenable: _pageN,
+                        builder: (BuildContext context, int page, Widget? _) => BarLabels(
+                          onTap: () => unawaited(_goToSheet()),
+                          page: page,
+                          pages: _pages,
+                          noun: 'Page',
+                          percent: (_pages <= 1 ? 0 : (page - 1) / (_pages - 1) * 100).round(),
+                          chapterTitle: _chapterLabel(page),
+                        ),
+                      ),
+                      ValueListenableBuilder<int>(
+                        valueListenable: _pageN,
+                        builder: (BuildContext context, int page, Widget? _) => PageScrubber(
+                          value: _pages <= 1 ? 0 : (page - 1) / (_pages - 1),
+                          tick: _lastPage == null ? null : (_lastPage! - 1) / math.max(1, _pages - 1),
+                          label: (double v) {
+                            final int p = (v * (_pages - 1)).round() + 1;
+                            final String? section = _sectionTitle(p);
+                            return section == null ? 'p. $p' : 'p. $p · $section';
+                          },
+                          preview: (double v) {
+                            final int p = (v * (_pages - 1)).round() + 1;
+                            return _Thumb(renderer: _renderer!, page: p, look: _look(), width: 96);
+                          },
+                          onDragging: (bool d) {
+                            if (d) _lastPage = _page;
+                            setState(() {});
+                          },
+                          onChanged: (double v) => _jumpWithBack((v * (_pages - 1)).round() + 1),
+                        ),
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: <Widget>[
+                          AppIconButton(icon: AppIcons.toc, semanticLabel: 'Contents', onPressed: _contents),
+                          AppIconButton(icon: AppIcons.gridView, semanticLabel: 'Pages', onPressed: _thumbnails),
+                          AppIconButton(
+                            icon: AppIcons.crop,
+                            active: crop,
+                            semanticLabel: crop ? 'Show margins' : 'Crop margins',
+                            onPressed: _toggleCrop,
+                          ),
+                          AppIconButton(
+                            icon: AppIcons.displaySettings,
+                            semanticLabel: 'Page settings',
+                            onPressed: () => showReadingSettings(context, pdf: true),
+                          ),
                           ValueListenableBuilder<int>(
                             valueListenable: _pageN,
-                            builder: (BuildContext context, int page, Widget? _) => PageScrubber(
-                              value: _pages <= 1 ? 0 : (page - 1) / (_pages - 1),
-                              tick: _lastPage == null ? null : (_lastPage! - 1) / math.max(1, _pages - 1),
-                              startLabel: (double v) => '${(v * (_pages - 1)).round() + 1}',
-                              endLabel: '$_pages',
-                              label: (double v) {
-                                final int p = (v * (_pages - 1)).round() + 1;
-                                final String? section = _sectionTitle(p);
-                                return section == null ? 'p. $p' : 'p. $p · $section';
-                              },
-                              preview: (double v) {
-                                final int p = (v * (_pages - 1)).round() + 1;
-                                return _Thumb(renderer: _renderer!, page: p, look: _look(), width: 96);
-                              },
-                              onDragging: (bool d) {
-                                if (d) _lastPage = _page;
-                                setState(() {});
-                              },
-                              onChanged: (double v) => _jumpWithBack((v * (_pages - 1)).round() + 1),
-                            ),
-                          ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: <Widget>[
-                              AppIconButton(
-                                icon: AppIcons.toc,
-                                filled: false,
-                                semanticLabel: 'Contents',
-                                onPressed: _contents,
-                              ),
-                              AppIconButton(
-                                icon: AppIcons.gridView,
-                                filled: false,
-                                semanticLabel: 'Pages',
-                                onPressed: _thumbnails,
-                              ),
-                              AppIconButton(
-                                icon: AppIcons.crop,
-                                filled: false,
-                                active: crop,
-                                semanticLabel: crop ? 'Show margins' : 'Crop margins',
-                                onPressed: _toggleCrop,
-                              ),
-                              AppIconButton(
-                                icon: AppIcons.displaySettings,
-                                filled: false,
-                                semanticLabel: 'Page settings',
-                                onPressed: () => showReadingSettings(context, pdf: true),
-                              ),
-                              ValueListenableBuilder<int>(
-                                valueListenable: _pageN,
-                                builder: (BuildContext context, int page, Widget? _) {
-                                  final Annotation? bookmark = _bookmarkHere;
-                                  return AppIconButton(
-                                    icon: bookmark != null ? AppIcons.bookmark : AppIcons.bookmarkAdd,
-                                    fill: bookmark != null,
-                                    tint: bookmark != null ? c.primary : null,
-                                    filled: false,
-                                    semanticLabel: bookmark != null ? 'Remove bookmark' : 'Bookmark this page',
-                                    onPressed: _toggleBookmark,
-                                  );
-                                },
-                              ),
-                            ],
+                            builder: (BuildContext context, int page, Widget? _) {
+                              final Annotation? bookmark = _bookmarkHere;
+                              return AppIconButton(
+                                icon: bookmark != null ? AppIcons.bookmark : AppIcons.bookmarkAdd,
+                                fill: bookmark != null,
+                                active: bookmark != null,
+                                semanticLabel: bookmark != null ? 'Remove bookmark' : 'Bookmark this page',
+                                onPressed: _toggleBookmark,
+                              );
+                            },
                           ),
                         ],
                       ),
-                    ),
+                    ],
+                  ),
+                ),
+              ),
             ),
             if (_backChip != null)
               Positioned(
@@ -1520,9 +1842,11 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
                 right: 0,
                 child: Center(
                   child: TimedChip(
-                    key: ValueKey<String>(_backChip!),
+                    key: ValueKey<int>(_backSeq),
                     text: _backChip!,
-                    icon: AppIcons.back,
+                    onDone: () => setState(() => _backChip = null),
+                    icon: _backAhead ? AppIcons.arrowForward : AppIcons.back,
+                    iconAfter: _backAhead,
                     duration: Motion.chipScrubBack,
                     onTap: () {
                       final int? to = _backTo;
@@ -1545,7 +1869,8 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     );
   }
 
-  String? _sectionTitle(int page) {
+  /// The outline entry the page falls under, as the file names it.
+  String? _outlineTitle(int page) {
     String? best;
     void walk(List<PdfOutlineNode> nodes) {
       for (final PdfOutlineNode n in nodes) {
@@ -1555,9 +1880,24 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     }
 
     walk(_outline);
+    return best;
+  }
+
+  static final RegExp _chapterWord = RegExp(r'^CHAPTER ([IVXLC\d]+)', caseSensitive: false);
+
+  String? _sectionTitle(int page) {
+    final String? best = _outlineTitle(page);
     if (best == null) return null;
-    final RegExpMatch? m = RegExp(r'^CHAPTER ([IVXLC\d]+)', caseSensitive: false).firstMatch(best!);
-    return m == null ? (best!.length > 18 ? '${best!.substring(0, 18)}…' : best) : 'Ch. ${m[1]}';
+    final RegExpMatch? m = _chapterWord.firstMatch(best);
+    return m == null ? (best.length > 18 ? '${best.substring(0, 18)}…' : best) : 'Ch. ${m[1]}';
+  }
+
+  /// The footer's right label: "Chapter 7", or the entry's title, which the label shortens by fit.
+  String? _chapterLabel(int page) {
+    final String? best = _outlineTitle(page);
+    if (best == null) return null;
+    final RegExpMatch? m = _chapterWord.firstMatch(best);
+    return m == null ? best : 'Chapter ${m[1]}';
   }
 
   /// The selection's handles and toolbar, following the page as it scrolls
@@ -1634,149 +1974,86 @@ class _PdfScreenState extends ConsumerState<PdfScreen> with WidgetsBindingObserv
     );
   }
 
-  Widget _searchBar(UnfurlColors c) => ListenableBuilder(listenable: _searchTick, builder: (_, _) => _searchBarBody(c));
+  /// The sheet's line: the count grows while the index builds.
+  String get _summary {
+    final bool more = _indexed < _pages;
+    if (_hits.isEmpty) return more ? 'Searching…' : 'No results';
+    if (_hits.length == 1 && !more) return '1 result';
+    return '${_hit + 1} of ${_hits.length} ${_hits.length == 1 ? 'result' : 'results'}${more ? '…' : ''}';
+  }
 
-  Widget _searchBarBody(UnfurlColors c) => Container(
-    decoration: BoxDecoration(
-      color: c.surface,
-      border: Border(bottom: BorderSide(color: c.outline)),
-    ),
-    padding: EdgeInsets.fromLTRB(Space.md, MediaQuery.paddingOf(context).top + Space.xs, Space.sm, 10),
-    child: Row(
-      spacing: Space.xs,
+  /// The stepper and the results sheet: only they listen to [_searchTick].
+  Widget _searchOverlay() => ListenableBuilder(
+    listenable: _searchTick,
+    builder: (BuildContext context, Widget? _) => Stack(
       children: <Widget>[
-        Expanded(
-          child: SearchField(
-            hint: 'Search in PDF',
-            autofocus: true,
-            height: 48,
-            onChanged: _searchSoon,
-            trailing: _query.length < 2
-                ? null
-                : Text(
-                    _hits.isEmpty
-                        ? (_indexed < _pages ? '…' : 'No results')
-                        : '${_hit + 1} of ${_hits.length}${_indexed < _pages ? '…' : ''}',
-                    style: UnfurlType.monoLabel.copyWith(color: c.onSurfaceVariant),
-                  ),
-          ),
+        SearchStepper(
+          visible: _searching && _hits.isNotEmpty,
+          onPrevious: () => unawaited(_goToHit(_hit - 1 + _hits.length)),
+          onNext: () => unawaited(_goToHit(_hit + 1)),
         ),
-        AppIconButton(
-          icon: AppIcons.arrowUp,
-          filled: false,
-          semanticLabel: 'Previous result',
-          onPressed: _hits.isEmpty ? null : () => _goToHit(_hit - 1),
-        ),
-        AppIconButton(
-          icon: AppIcons.arrowDown,
-          filled: false,
-          semanticLabel: 'Next result',
-          onPressed: _hits.isEmpty ? null : () => _goToHit(_hit + 1),
+        SearchResultsPanel(
+          visible: _searching && _query.length >= 2,
+          summary: _summary,
+          count: _hits.length,
+          current: _hit,
+          session: _searchGen,
+          open: _resultsOpen,
+          onToggle: () {
+            _resultsOpen = !_resultsOpen;
+            _searchTick.value++;
+          },
+          itemBuilder: _hitRow,
         ),
       ],
     ),
   );
 
-  Widget _results(UnfurlColors c) => ListenableBuilder(listenable: _searchTick, builder: (_, _) => _resultsBody(c));
-
-  Widget _resultsBody(UnfurlColors c) {
-    if (_hits.isEmpty) return const SizedBox.shrink();
-    final int pages = _hits.map(((int, int) h) => h.$1).toSet().length;
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
-        border: Border(top: BorderSide(color: c.outline)),
-      ),
-      padding: EdgeInsets.only(top: 10, bottom: MediaQuery.paddingOf(context).bottom + Space.md),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          PressableRow(
-            onTap: () {
-              _resultsOpen = !_resultsOpen;
-              _searchTick.value++;
-            },
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(Space.screen, 0, Space.screen, Space.sm),
-              child: Row(
-                children: <Widget>[
-                  Expanded(
-                    child: SectionHeader(
-                      label:
-                          '${_hits.length} ${_hits.length == 1 ? 'result' : 'results'} · $pages ${pages == 1 ? 'page' : 'pages'}',
-                    ),
-                  ),
-                  ChevronTurn(expanded: _resultsOpen, openDegrees: 180, size: 18, color: c.onSurfaceVariant),
-                ],
+  Widget _hitRow(BuildContext context, int i, bool cur) {
+    final UnfurlColors c = context.colors;
+    final (int p, int at, int len) = _hits[i];
+    final String t = (_texts[p]?.text ?? _plain[p] ?? '').replaceAll(RegExp(r'\s'), ' ');
+    final int a = math.max(0, at - 24), b = math.min(t.length, at + len + 36);
+    return ColoredBox(
+      color: c.primaryContainer.withValues(alpha: cur ? 1 : 0),
+      child: PressableRow(
+        onTap: () => unawaited(_goToHit(i)),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Space.screen, vertical: 10),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: Space.md,
+            children: <Widget>[
+              SizedBox(
+                width: 40,
+                child: Text(
+                  'p. $p',
+                  style: UnfurlType.monoLabel.copyWith(color: cur ? c.onPrimaryContainer : c.onSurfaceVariant),
+                ),
               ),
-            ),
-          ),
-          ExpandCollapse(
-            expanded: _resultsOpen,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 220),
-              child: ListView.builder(
-                shrinkWrap: true,
-                padding: EdgeInsets.zero,
-                itemCount: _hits.length,
-                itemBuilder: (BuildContext context, int i) {
-                  final (int p, int at) = _hits[i];
-                  final String t = (_texts[p]?.text ?? '').replaceAll(RegExp(r'\s'), ' ');
-                  final int a = math.max(0, at - 24), b = math.min(t.length, at + _query.length + 36);
-                  final bool cur = i == _hit;
-                  return ColoredBox(
-                    color: c.primaryContainer.withValues(alpha: cur ? 1 : 0),
-                    child: PressableRow(
-                      onTap: () => _goToHit(i),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: Space.screen, vertical: 10),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          spacing: Space.md,
-                          children: <Widget>[
-                            SizedBox(
-                              width: 40,
-                              child: Text(
-                                'p. $p',
-                                style: UnfurlType.monoLabel.copyWith(
-                                  color: cur ? c.onPrimaryContainer : c.onSurfaceVariant,
-                                ),
-                              ),
-                            ),
-                            Expanded(
-                              child: Text.rich(
-                                TextSpan(
-                                  children: <TextSpan>[
-                                    TextSpan(text: '…${t.substring(a, at)}'),
-                                    TextSpan(
-                                      text: t.substring(at, math.min(t.length, at + _query.length)),
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                        fontVariations: <FontVariation>[FontVariation('wght', 700)],
-                                      ),
-                                    ),
-                                    TextSpan(text: '${t.substring(math.min(t.length, at + _query.length), b)}…'),
-                                  ],
-                                ),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: UnfurlType.note.copyWith(
-                                  height: 1.4,
-                                  color: cur ? c.onPrimaryContainer : c.onSurface,
-                                ),
-                              ),
-                            ),
-                          ],
+              Expanded(
+                child: Text.rich(
+                  TextSpan(
+                    children: <TextSpan>[
+                      TextSpan(text: '…${t.substring(a, at)}'),
+                      TextSpan(
+                        text: t.substring(at, math.min(t.length, at + len)),
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontVariations: <FontVariation>[FontVariation('wght', 700)],
                         ),
                       ),
-                    ),
-                  );
-                },
+                      TextSpan(text: '${t.substring(math.min(t.length, at + len), b)}…'),
+                    ],
+                  ),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: UnfurlType.note.copyWith(height: 1.4, color: cur ? c.onPrimaryContainer : c.onSurface),
+                ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -1837,6 +2114,33 @@ class _Note extends StatelessWidget {
   }
 }
 
+const int _thumbColumns = 3;
+const double _thumbGap = 14;
+
+double _thumbRatio(double a) => a / (1 + 0.16 / a * 0.71);
+
+/// The row to show: the current page's, or in a filtered list the first entry at or after it (else the last).
+@visibleForTesting
+int thumbnailIndex(List<int> pages, int current) {
+  if (pages.isEmpty) return 0;
+  final int i = pages.indexWhere((int p) => p >= current);
+  return i < 0 ? pages.length - 1 : i;
+}
+
+/// Scroll offset that centres grid item [index] (clamped at the top; the scrollable clamps the end).
+@visibleForTesting
+double thumbnailOffset({
+  required int index,
+  required double gridWidth,
+  required double aspect,
+  required double viewport,
+}) {
+  final double cellW = (gridWidth - (_thumbColumns - 1) * _thumbGap) / _thumbColumns;
+  final double cellH = cellW / _thumbRatio(aspect);
+  final double top = (index ~/ _thumbColumns) * (cellH + Space.lg);
+  return math.max(0, top - (viewport - cellH) / 2);
+}
+
 /// A rendered page thumbnail.
 class _Thumb extends StatefulWidget {
   const _Thumb({required this.renderer, required this.page, required this.look, required this.width});
@@ -1857,8 +2161,9 @@ class _ThumbState extends State<_Thumb> {
     final ui.Image? img = widget.renderer.cached(widget.page, px, widget.look);
     if (img == null || img.width < px) {
       unawaited(
-        widget.renderer.render(widget.page, px, widget.look).then((_) {
-          if (mounted) setState(() {});
+        widget.renderer.render(widget.page, px, widget.look).then((ui.Image? done) {
+          // A page that failed to render gives null: nothing new to draw.
+          if (done != null && mounted) setState(() {});
         }),
       );
     }
@@ -1894,14 +2199,42 @@ class _Thumbnails extends StatefulWidget {
 
 class _ThumbnailsState extends State<_Thumbnails> {
   bool _bookmarkedOnly = false;
+  ScrollController? _scroll;
+
+  List<int> get _list => <int>[
+    for (int p = 1; p <= widget.pages; p++)
+      if (!_bookmarkedOnly || widget.bookmarked.contains(p)) p,
+  ];
+
+  /// Built in the first layout (it needs the grid's size), and again when the tab changes, already at the right place.
+  ScrollController _controller(BoxConstraints box, List<int> pages) => _scroll ??= ScrollController(
+    initialScrollOffset: thumbnailOffset(
+      index: thumbnailIndex(pages, widget.current),
+      gridWidth: box.maxWidth - 2 * Space.screen,
+      aspect: widget.aspect(1),
+      viewport: box.maxHeight,
+    ),
+  );
+
+  void _setTab(bool bookmarked) {
+    if (bookmarked == _bookmarkedOnly) return;
+    setState(() {
+      _bookmarkedOnly = bookmarked;
+      _scroll?.dispose();
+      _scroll = null;
+    });
+  }
+
+  @override
+  void dispose() {
+    _scroll?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final UnfurlColors c = context.colors;
-    final List<int> pages = <int>[
-      for (int p = 1; p <= widget.pages; p++)
-        if (!_bookmarkedOnly || widget.bookmarked.contains(p)) p,
-    ];
+    final List<int> pages = _list;
     return Scaffold(
       body: SafeArea(
         bottom: false,
@@ -1930,77 +2263,76 @@ class _ThumbnailsState extends State<_Thumbnails> {
               child: Row(
                 spacing: Space.sm,
                 children: <Widget>[
-                  PillChip(
-                    label: 'All',
-                    selected: !_bookmarkedOnly,
-                    onTap: () => setState(() => _bookmarkedOnly = false),
-                  ),
+                  PillChip(label: 'All', selected: !_bookmarkedOnly, onTap: () => _setTab(false)),
                   PillChip(
                     label: 'Bookmarked',
                     selected: _bookmarkedOnly,
                     leading: const AppIcon(AppIcons.bookmark, size: 18),
-                    onTap: () => setState(() => _bookmarkedOnly = true),
+                    onTap: () => _setTab(true),
                   ),
                 ],
               ),
             ),
             Expanded(
-              child: GridView.builder(
-                padding: const EdgeInsets.fromLTRB(Space.screen, 0, Space.screen, Space.bottomSafe),
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 3,
-                  mainAxisSpacing: Space.lg,
-                  crossAxisSpacing: 14,
-                  childAspectRatio: widget.aspect(1) / (1 + 0.16 / widget.aspect(1) * 0.71),
-                ),
-                itemCount: pages.length,
-                itemBuilder: (BuildContext context, int i) {
-                  final int p = pages[i];
-                  final bool cur = p == widget.current;
-                  return Semantics(
-                    button: true,
-                    label: 'Page $p${cur ? ', current' : ''}',
-                    child: Pressable(
-                      kind: PressKind.card,
-                      child: GestureDetector(
-                        onTap: () => Navigator.of(context).pop(p),
-                        child: Column(
-                          spacing: 6,
-                          children: <Widget>[
-                            Expanded(
-                              child: AspectRatio(
-                                aspectRatio: widget.aspect(p),
-                                child: Container(
-                                  decoration: BoxDecoration(
-                                    border: Border.all(color: cur ? c.primary : c.outline, width: cur ? 3 : 1),
-                                  ),
-                                  child: Stack(
-                                    fit: StackFit.expand,
-                                    children: <Widget>[
-                                      _Thumb(renderer: widget.renderer, page: p, look: widget.look, width: 110),
-                                      if (widget.bookmarked.contains(p))
-                                        Positioned(
-                                          top: -2,
-                                          right: 4,
-                                          child: AppIcon(AppIcons.bookmark, fill: true, size: 20, color: c.primary),
-                                        ),
-                                    ],
+              child: LayoutBuilder(
+                builder: (BuildContext context, BoxConstraints box) => GridView.builder(
+                  controller: _controller(box, pages),
+                  padding: const EdgeInsets.fromLTRB(Space.screen, 0, Space.screen, Space.bottomSafe),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: _thumbColumns,
+                    mainAxisSpacing: Space.lg,
+                    crossAxisSpacing: _thumbGap,
+                    childAspectRatio: _thumbRatio(widget.aspect(1)),
+                  ),
+                  itemCount: pages.length,
+                  itemBuilder: (BuildContext context, int i) {
+                    final int p = pages[i];
+                    final bool cur = p == widget.current;
+                    return Semantics(
+                      button: true,
+                      label: 'Page $p${cur ? ', current' : ''}',
+                      child: Pressable(
+                        kind: PressKind.card,
+                        child: GestureDetector(
+                          onTap: () => Navigator.of(context).pop(p),
+                          child: Column(
+                            spacing: 6,
+                            children: <Widget>[
+                              Expanded(
+                                child: AspectRatio(
+                                  aspectRatio: widget.aspect(p),
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      border: Border.all(color: cur ? c.primary : c.outline, width: cur ? 3 : 1),
+                                    ),
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: <Widget>[
+                                        _Thumb(renderer: widget.renderer, page: p, look: widget.look, width: 110),
+                                        if (widget.bookmarked.contains(p))
+                                          Positioned(
+                                            top: -2,
+                                            right: 4,
+                                            child: AppIcon(AppIcons.bookmark, fill: true, size: 20, color: c.primary),
+                                          ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                            Text(
-                              '$p',
-                              style: UnfurlType.monoLabel
-                                  .copyWith(color: cur ? c.accent : c.onSurfaceVariant)
-                                  .copyWith(fontWeight: cur ? FontWeight.w700 : FontWeight.w500),
-                            ),
-                          ],
+                              Text(
+                                '$p',
+                                style: UnfurlType.monoLabel
+                                    .copyWith(color: cur ? c.accent : c.onSurfaceVariant)
+                                    .copyWith(fontWeight: cur ? FontWeight.w700 : FontWeight.w500),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  );
-                },
+                    );
+                  },
+                ),
               ),
             ),
           ],

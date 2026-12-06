@@ -73,6 +73,8 @@ abstract final class Motion {
   /// the page chip, a zoom % chip, the text-size chip, the scrubber's "Back to
   /// p." chip, a link's "Back" chip, the chrome while read aloud plays, and
   /// toasts (with an action or an error, longer: the undo window).
+  /// The opening card's tips and facts: one on screen this long.
+  static const Duration tipRotate = Duration(seconds: 5);
   static const Duration chipPage = Duration(milliseconds: 1500);
   static const Duration chipZoom = Duration(seconds: 1);
   static const Duration chipSize = Duration(milliseconds: 900);
@@ -139,6 +141,20 @@ abstract final class Motion {
   static const Duration themeReveal = Duration(milliseconds: 800);
   static const Duration themeRevealSubtle = Duration(milliseconds: 500);
   static const Curve themeRevealCurve = Curves.easeInOutSine;
+
+  // ---- Work budgets (not animations): how long layout may hold a frame. ----
+  /// A layout slice at the start of a frame.
+  static const Duration layoutSlice = Duration(milliseconds: 6);
+
+  /// Filling in the rest of a book or paginated document: work, then at least [layoutGap] free.
+  static const Duration layoutFill = Duration(milliseconds: 4);
+  static const Duration layoutGap = Duration(milliseconds: 4);
+
+  /// The page in front, laid out before anything is shown.
+  static const Duration layoutFirst = Duration(milliseconds: 12);
+
+  /// The sleep timer's clock.
+  static const Duration clockTick = Duration(seconds: 1);
 
   // ---- Springs (mass 1). Interruptible: retarget with `springTo`. ----
   /// Small things: press, chips, radios, switch thumb, chevrons, menus.
@@ -303,12 +319,11 @@ class _RevealState extends State<Reveal> with SingleTickerProviderStateMixin {
       child: widget.child,
       builder: (BuildContext context, Widget? child) => Opacity(
         opacity: a.value,
-        child: plain
-            ? child
-            : Transform.translate(
-                offset: Offset(0, 8 * (1 - a.value)),
-                child: Transform.scale(scale: 0.98 + 0.02 * a.value, child: child),
-              ),
+        // The same wrappers at every level: a level change must not rebuild the content.
+        child: Transform.translate(
+          offset: Offset(0, plain ? 0 : 8 * (1 - a.value)),
+          child: Transform.scale(scale: plain ? 1 : 0.98 + 0.02 * a.value, child: child),
+        ),
       ),
     );
   }

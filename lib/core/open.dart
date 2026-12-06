@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../design_system/app_icon.dart';
 import '../design_system/app_snackbar.dart';
 import '../design_system/buttons.dart';
+import '../design_system/search_field.dart' show dismissKeyboard;
 import '../design_system/sheets.dart';
 import '../formats/format_registry.dart';
 import 'db/database.dart';
@@ -33,6 +34,8 @@ class OpenRequest {
 /// Opens [ref] in its viewer, or explains why Unfurl can't.
 Future<void> openDocument(BuildContext context, DocRef ref, {Locator? at, String? mode, Object? heroTag}) async {
   if (Formats.ofRef(ref) == null) return showUnsupportedSheet(context, ref);
+  // The Library's search field must not take the keyboard back when the reader closes.
+  dismissKeyboard();
   await context.push(
     Routes.document,
     extra: OpenRequest(ref, at: at, mode: mode, heroTag: heroTag),

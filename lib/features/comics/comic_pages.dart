@@ -97,15 +97,17 @@ class ComicPages {
 
   Future<void> _measure(int i, Uint8List b) async {
     if (dims.containsKey(i)) return;
+    ui.ImmutableBuffer? buffer;
     try {
-      final ui.ImmutableBuffer buffer = await ui.ImmutableBuffer.fromUint8List(b);
+      buffer = await ui.ImmutableBuffer.fromUint8List(b);
       final ui.ImageDescriptor d = await ui.ImageDescriptor.encoded(buffer);
       dims[i] = ui.Size(d.width.toDouble(), d.height.toDouble());
       d.dispose();
-      buffer.dispose();
       if (!_disposed) measured.value++;
     } on Object {
       // Not an image Flutter decodes: drawn as a broken page.
+    } finally {
+      buffer?.dispose();
     }
   }
 
@@ -185,7 +187,10 @@ class ComicPages {
       final ByteData? png = await img.toByteData(format: ui.ImageByteFormat.png);
       img.dispose();
       if (png == null) return null;
-      await f.writeAsBytes(png.buffer.asUint8List(), flush: true);
+      // Temp file then rename: a half-written PNG must never pass the existsSync checks.
+      final File tmp = File('${f.path}.tmp');
+      await tmp.writeAsBytes(png.buffer.asUint8List(), flush: true);
+      await tmp.rename(f.path);
       return f;
     } on Object {
       return null;

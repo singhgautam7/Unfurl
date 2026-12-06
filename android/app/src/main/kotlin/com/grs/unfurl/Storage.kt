@@ -3,6 +3,7 @@ package com.grs.unfurl
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -114,6 +115,30 @@ class Storage(private val context: Context) {
         true
     } catch (_: Exception) {
         false
+    }
+
+    /** Releases one file's grant (never a folder tree's). */
+    fun releaseFile(uri: String): Boolean = try {
+        val u = Uri.parse(uri)
+        if (DocumentsContract.isTreeUri(u)) false
+        else {
+            resolver.releasePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            true
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * Android keeps 128 persisted grants (512 from API 30) and drops the oldest, which are
+     * folder trees. Keep file grants to min(200, cap - trees - 16), oldest released first.
+     */
+    fun trimFileGrants() {
+        val all = resolver.persistedUriPermissions
+        val files = all.filter { !DocumentsContract.isTreeUri(it.uri) }
+        val cap = if (Build.VERSION.SDK_INT >= 30) 512 else 128
+        val budget = minOf(200, cap - (all.size - files.size) - 16).coerceAtLeast(0)
+        for (p in files.sortedBy { it.persistedTime }.dropLast(budget)) releaseFile(p.uri.toString())
     }
 
     /** "primary:Documents/Papers" becomes "Documents › Papers". */

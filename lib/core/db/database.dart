@@ -25,6 +25,7 @@ class Folders extends Table {
 @TableIndex(name: 'entries_parent', columns: <Symbol>{#folderId, #parent})
 @TableIndex(name: 'entries_ext', columns: <Symbol>{#ext})
 @TableIndex(name: 'entries_fp', columns: <Symbol>{#fingerprint})
+@TableIndex(name: 'entries_uri', columns: <Symbol>{#uri})
 class Entries extends Table {
   IntColumn get id => integer().autoIncrement()();
   IntColumn get folderId => integer().references(Folders, #id, onDelete: KeyAction.cascade)();
@@ -290,7 +291,7 @@ class AppDatabase extends _$AppDatabase {
 
   /// Bump with a tested migration on every schema change (data rule 4).
   @override
-  int get schemaVersion => 5;
+  int get schemaVersion => 6;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -332,6 +333,10 @@ class AppDatabase extends _$AppDatabase {
         await m.addColumn(recents, recents.senderPackage);
         await m.addColumn(recents, recents.persisted);
         await m.createIndex(recentsFp);
+      }
+      if (from < 6) {
+        // Library.touch and the image viewer look an entry up by uri on every open.
+        await m.createIndex(entriesUri);
       }
     },
     beforeOpen: (OpeningDetails details) async {

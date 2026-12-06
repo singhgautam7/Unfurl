@@ -43,6 +43,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * rar: junrar (UnRAR licence, extraction only), RAR 1.5 to 4.x; RAR5 reports
  * `unsupported`.
  */
+private const val MAX_ENTRY = 128L * 1024 * 1024
+private const val MAX_PREALLOC = 64L * 1024 * 1024
+
 class Comics(private val context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val books = ConcurrentHashMap<Int, Book>()
@@ -87,7 +90,8 @@ class Comics(private val context: Context) {
             } catch (e: LinkageError) {
                 // Commons Compress needs java.nio.file (Android 8+).
                 main.post { result.error("unsupported", "Needs Android 8 or later", null) }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Includes OutOfMemoryError (a zip bomb, a header claiming a huge size): report it, keep the thread.
                 main.post { result.error("damaged", e.message, null) }
             }
         }
@@ -115,10 +119,14 @@ class Comics(private val context: Context) {
                 String(magic, 257, 5, Charsets.US_ASCII) == "ustar" -> TarBook(channel, pfd)
                 else -> throw Problem("unsupported", "Not a comic archive")
             }
-        } catch (e: Exception) {
-            channel.close()
-            pfd.close()
+        } catch (e: Throwable) {
+            runCatching { channel.close() }
+            runCatching { pfd.close() }
             throw e
+        }
+        if (book.names.isEmpty()) {
+            runCatching { book.close() }
+            throw Problem("unsupported", "No pages in this archive")
         }
         val id = nextId.getAndIncrement()
         books[id] = book
@@ -145,6 +153,12 @@ class Comics(private val context: Context) {
         /** Entries the archive claims, when it could be listed at all. */
         var total: Int? = null
         abstract fun read(name: String): ByteArray?
+
+        /** Refuses an entry whose claimed size is beyond what a page can be (a bomb, a lying header). */
+        protected fun checkSize(size: Long) {
+            if (size > MAX_ENTRY) throw Problem("damaged", "A page is too large")
+        }
+
         open fun close() {
             channel.close()
             pfd.close()
@@ -182,7 +196,14 @@ class Comics(private val context: Context) {
                 total = entries.size
                 entries.keys.toList()
             } catch (e: IOException) {
-                salvageLocal(cache)
+                try {
+                    salvageLocal(cache)
+                } catch (t: Throwable) {
+                    // The constructor is failing: nobody will call close().
+                    runCatching { dup.close() }
+                    salvage?.deleteRecursively()
+                    throw t
+                }
             }
         }
 
@@ -212,6 +233,7 @@ class Comics(private val context: Context) {
         override fun read(name: String): ByteArray? {
             salvage?.let { dir -> return File(dir, names.indexOf(name).toString()).takeIf { it.exists() }?.readBytes() }
             val e = entries[name] ?: return null
+            checkSize(e.size)
             return zip!!.getInputStream(e).use { it.readBytes() }
         }
 
@@ -239,7 +261,10 @@ class Comics(private val context: Context) {
             names = entries.keys.toList()
         }
 
-        override fun read(name: String): ByteArray? = entries[name]?.let { e -> seven.getInputStream(e).use { it.readBytes() } }
+        override fun read(name: String): ByteArray? = entries[name]?.let { e ->
+            checkSize(e.size)
+            seven.getInputStream(e).use { it.readBytes() }
+        }
 
         override fun close() {
             seven.close()
@@ -251,21 +276,35 @@ class Comics(private val context: Context) {
     private class TarBook(channel: FileChannel, pfd: ParcelFileDescriptor) : Book(channel, pfd) {
         override val kind = "tar"
         private val dup: ParcelFileDescriptor = pfd.dup()
-        private val tar = TarFile(FileInputStream(dup.fileDescriptor).channel)
+        private val tar: TarFile = try {
+            TarFile(FileInputStream(dup.fileDescriptor).channel)
+        } catch (t: Throwable) {
+            runCatching { dup.close() }
+            throw t
+        }
         private val entries = LinkedHashMap<String, TarArchiveEntry>()
         override val names: List<String>
 
         init {
-            for (e in tar.entries) {
-                if (!e.isFile) continue
-                if (isInfo(e.name)) info = tar.getInputStream(e).use { String(it.readBytes(), Charsets.UTF_8) }
-                else if (isImage(e.name)) entries[e.name] = e
+            try {
+                for (e in tar.entries) {
+                    if (!e.isFile) continue
+                    if (isInfo(e.name)) info = tar.getInputStream(e).use { String(it.readBytes(), Charsets.UTF_8) }
+                    else if (isImage(e.name)) entries[e.name] = e
+                }
+            } catch (t: Throwable) {
+                runCatching { tar.close() }
+                runCatching { dup.close() }
+                throw t
             }
             total = entries.size
             names = entries.keys.toList()
         }
 
-        override fun read(name: String): ByteArray? = entries[name]?.let { e -> tar.getInputStream(e).use { it.readBytes() } }
+        override fun read(name: String): ByteArray? = entries[name]?.let { e ->
+            checkSize(e.size)
+            tar.getInputStream(e).use { it.readBytes() }
+        }
 
         override fun close() {
             tar.close()
@@ -297,7 +336,12 @@ class Comics(private val context: Context) {
             names = headers.keys.toList()
         }
 
-        private fun extract(h: FileHeader): ByteArray = ByteArrayOutputStream(h.fullUnpackSize.toInt().coerceAtLeast(0)).also { archive.extractFile(h, it) }.toByteArray()
+        private fun extract(h: FileHeader): ByteArray {
+            checkSize(h.fullUnpackSize)
+            // The header is untrusted: start small, the stream grows as real bytes arrive.
+            val start = h.fullUnpackSize.coerceIn(0L, MAX_PREALLOC).toInt()
+            return ByteArrayOutputStream(start).also { archive.extractFile(h, it) }.toByteArray()
+        }
 
         override fun read(name: String): ByteArray? = headers[name]?.let(::extract)
 

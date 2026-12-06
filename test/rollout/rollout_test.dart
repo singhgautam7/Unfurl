@@ -86,7 +86,7 @@ void main() {
         expect(n, 11);
       });
 
-      testWidgets('reader sheet rows: ThemeSwatch and AlignControl taps', (WidgetTester t) async {
+      testWidgets('reader sheet rows: ThemeSwatch and Hyphenation taps', (WidgetTester t) async {
         SharedPreferences.setMockInitialValues(<String, Object>{});
         final SharedPreferences p = await SharedPreferences.getInstance();
         int swatch = 0;
@@ -100,7 +100,7 @@ void main() {
                   onTap: () => swatch++,
                   semantic: 'Sepia',
                 ),
-                const AlignControl(),
+                const ReadingSettingsList(live: false),
               ],
             ),
             level,
@@ -109,11 +109,13 @@ void main() {
         );
         await t.tap(find.bySemanticsLabel('Sepia'));
         expect(swatch, 1);
-        final ProviderContainer c = ProviderScope.containerOf(t.element(find.byType(AlignControl)));
-        final bool before = c.read(readingPrefsProvider).justify;
-        await t.tap(find.bySemanticsLabel(before ? 'Left aligned' : 'Justified'));
+        final ProviderContainer c = ProviderScope.containerOf(t.element(find.byType(ReadingSettingsList)));
+        final bool before = c.read(readingPrefsProvider).hyphenate;
+        await t.ensureVisible(find.bySemanticsLabel(RegExp('^Hyphenation')));
         await t.pumpAndSettle();
-        expect(c.read(readingPrefsProvider).justify, !before);
+        await t.tap(find.bySemanticsLabel(RegExp('^Hyphenation')));
+        await t.pumpAndSettle();
+        expect(c.read(readingPrefsProvider).hyphenate, !before);
       });
     });
   }

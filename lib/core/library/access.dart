@@ -89,3 +89,32 @@ class AccessProblem {
   /// "Open in file manager" would work (a file at its place, or its folder).
   bool get canShowFolder => state == FileAccess.noAccess && folderApp;
 }
+
+/// Where a file is, for people (Book info): the folder as a path, "Downloads",
+/// or the app it came from. Never a raw URI, never a guess: when the place
+/// isn't known, the label says how the file arrived instead.
+String locationLabel({String? uri, String? docId, String? authority, String? sender}) {
+  final Uri? u = uri == null ? null : Uri.tryParse(uri);
+  String? id = docId;
+  // A document of Android's own storage names its place, even inside a tree.
+  if (id == null && u != null && u.authority == _storage && u.pathSegments.contains('document')) {
+    id = u.pathSegments[u.pathSegments.lastIndexOf('document') + 1];
+  }
+  if (id == null && u != null && u.scheme == 'file') {
+    final RegExpMatch? m = RegExp(r'^/storage/(?:emulated/0|([^/]+))/(.+)$').firstMatch(u.path);
+    if (m != null) id = '${m.group(1) ?? 'primary'}:${m.group(2)}';
+  }
+  if (id != null && id.contains(':')) {
+    final DocId d = DocId(id);
+    final String folder = d.folder.path;
+    if (folder == 'Download') return 'Downloads';
+    if (d.volume == 'primary') return folder.isEmpty ? 'Internal storage' : folder;
+    return folder.isEmpty ? 'SD card' : 'SD card · $folder';
+  }
+  if ((authority ?? u?.authority) == _downloads) return 'Downloads';
+  if (sender != null && sender.isNotEmpty) return 'Shared from $sender';
+  return 'Opened from another app';
+}
+
+const String _storage = 'com.android.externalstorage.documents';
+const String _downloads = 'com.android.providers.downloads.documents';

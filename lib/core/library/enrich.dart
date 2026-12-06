@@ -41,7 +41,10 @@ abstract final class Covers {
 
   static Future<Directory>? _opening;
 
-  static Future<Directory> dir() => _opening ??= _open();
+  static Future<Directory> dir() => _opening ??= _open().catchError((Object e, StackTrace st) {
+    _opening = null; // one early failure must not break covers for the session
+    Error.throwWithStackTrace(e, st);
+  });
 
   static Future<Directory> _open() async {
     // App storage, not the cache: Android purges caches when space runs low,
@@ -104,7 +107,7 @@ abstract final class Covers {
     final List<(File, FileStat)> stats = <(File, FileStat)>[
       for (final FileSystemEntity e in Directory(path).listSync())
         if (e is File) (e, e.statSync()),
-    ]..sort(((File, FileStat) a, (File, FileStat) b) => b.$2.accessed.compareTo(a.$2.accessed));
+    ]..sort(((File, FileStat) a, (File, FileStat) b) => b.$2.modified.compareTo(a.$2.modified));
     int total = 0;
     final List<String> gone = <String>[];
     for (final (File f, FileStat s) in stats) {
@@ -220,6 +223,7 @@ class Enricher {
           if (_marks.length >= 25 || _sinceFlush.elapsedMilliseconds > 1000) await _flush();
         }
         await _flush();
+        if (todo.length == 200) _again = true; // a full page: more may be waiting
       } while (_again);
     } finally {
       _running = false;
@@ -246,6 +250,10 @@ class Enricher {
       );
     });
   }
+
+  /// Above this a book is listed with the generic tile: no metadata or cover read.
+  /// ponytail: 50 MB; read the zip's central directory through `pread` to lift it.
+  static const int _metaCap = 50 * 1024 * 1024;
 
   Future<void> _one(Entry e) async {
     Future<void> mark(EntriesCompanion c) async => _marks[e.id] = c;
@@ -283,7 +291,7 @@ class Enricher {
         } finally {
           await comic.close();
         }
-      } else if (format != null) {
+      } else if (format != null && e.size <= _metaCap) {
         final Uint8List? bytes = await Files.readAll(e.uri);
         if (bytes == null) return await mark(const EntriesCompanion(enriched: Value<int>(-1)));
         final BookMeta meta = await _meta(format.id, bytes, e.name);
@@ -310,7 +318,7 @@ class Enricher {
           enriched: Value<int>(switch (p.kind) {
             ProblemKind.drm => -2,
             ProblemKind.unsupported => -3,
-            ProblemKind.damaged => -1,
+            ProblemKind.damaged || ProblemKind.tooLarge => -1,
           }),
         ),
       );

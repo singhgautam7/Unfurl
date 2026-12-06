@@ -51,8 +51,11 @@ abstract final class ReflowCache {
         await file.delete();
         return null;
       }
-      // Android mounts storage noatime, so the modified time is the LRU clock.
-      await file.setLastModified(DateTime.now());
+      // Android mounts storage noatime, so the modified time is the LRU clock. A failure to stamp it must not
+      // throw away a document that decoded: preparing it again takes minutes.
+      try {
+        await file.setLastModified(DateTime.now());
+      } catch (_) {}
       return doc;
     } catch (_) {
       return null;
@@ -124,7 +127,9 @@ abstract final class ReflowCache {
     int total = 0;
     for (final (File f, DateTime _, int size) in entries) {
       total += size;
-      if (total > cap) {
+      // The newest stays even when it alone passes the cap: deleting what was just written means a book of
+      // pictures is prepared again on every visit.
+      if (total > cap && f != entries.first.$1) {
         try {
           await f.delete();
         } catch (_) {}
